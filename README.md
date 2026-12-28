@@ -15,7 +15,7 @@
   <sub>First-run launch intro · <a href="clients/windows/assets/cosmic_launch.mp4">Watch full 1080p MP4 demo</a></sub>
 </p>
 
-> Based on open-source [Freefall](https://github.com/walidboulanouar/freefall) (MIT License), redesigned for Windows with a soft eye-friendly **Frost** studio UI, floating **58×58 Cosmic Orb**, **Refined Cosmic Comet Tail** cursor, bundled studio voice clips, and a 1-click installer.
+> Based on open-source [Freefall](https://github.com/walidboulanouar/freefall) (MIT License), redesigned for Windows with multiple curated themes (**Soft Frost**, **Cosmic**, **Aurora**, **Ocean**, **Sunset**), a refined **Cosmic Comet Tail** cursor, bundled studio voice clips, and a classic **VS Code-style Setup Wizard**.
 
 ---
 
@@ -25,31 +25,41 @@
   <tr>
     <td align="center" width="50%">
       <img src="assets/cosmic/cosmic-home-frost.png" alt="Cosmic Home — Soft Frost" width="100%" /><br>
-      <sub><b>Home — Soft Frost Studio</b> (calm slate-mist UI)</sub>
+      <sub><b>Home — Soft Frost</b> (calm slate-mist daylight UI)</sub>
     </td>
+    <td align="center" width="50%">
+      <img src="assets/cosmic/cosmic-home-cosmic.png" alt="Cosmic Home — Cosmic Dark" width="100%" /><br>
+      <sub><b>Home — Cosmic Dark</b> (deep obsidian dot orb)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/cosmic/cosmic-home-ocean.png" alt="Cosmic Home — Ocean" width="100%" /><br>
+      <sub><b>Home — Ocean</b> (deep marine glass)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/cosmic/cosmic-home-sunset.png" alt="Cosmic Home — Sunset" width="100%" /><br>
+      <sub><b>Home — Sunset</b> (muted plum twilight)</sub>
+    </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <img src="assets/cosmic/cosmic-preloader-dots.png" alt="460-Dot Cosmic Preloader" width="100%" /><br>
       <sub><b>460-Dot Cosmic Preloader</b> (assembles on launch)</sub>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="50%">
       <img src="assets/cosmic/cosmic-unlock-api.png" alt="Unlock Cosmic API Key Screen" width="100%" /><br>
       <sub><b>API-Key-Only Setup</b> (Gemini <code>AIza...</code> / OpenAI <code>sk-...</code>)</sub>
     </td>
-    <td align="center" width="50%">
-      <img src="assets/cosmic/cosmic-installer-1click.png" alt="1-Click Compact Installer" width="76%" /><br>
-      <sub><b>1-Click Auto Installer</b> (<code>428×158</code> borderless setup)</sub>
-    </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="assets/cosmic/cosmic-orb-idle.png" alt="Floating Orb Idle" width="110" /><br>
-      <sub><b>Floating Orb (Idle)</b> — pure circular dancing dots</sub>
+      <img src="assets/cosmic/cosmic-setup-vscode.png" alt="Cosmic Setup Wizard — Installing" width="100%" /><br>
+      <sub><b>Windows Setup Wizard</b> (live package log &amp; green progress bar)</sub>
     </td>
     <td align="center" width="50%">
-      <img src="assets/cosmic/cosmic-orb-live.png" alt="Floating Orb Live" width="110" /><br>
-      <sub><b>Floating Orb (Active)</b> — tap to Start / Stop voice</sub>
+      <img src="assets/cosmic/cosmic-setup-finish.png" alt="Cosmic Setup Wizard — Complete" width="100%" /><br>
+      <sub><b>Setup Complete</b> (License → Location → Tasks → Install → Launch)</sub>
     </td>
   </tr>
 </table>
@@ -62,7 +72,7 @@ Grab the latest release from **[Releases → v0.4.0](https://github.com/darkshad
 
 | File | Purpose |
 | --- | --- |
-| `Cosmic-Setup-0.4.0.exe` | 1-click installer (`9.79 MB`) — installs Cosmic, shortcuts & Python 3.13 deps |
+| `Cosmic-Setup-0.4.0.exe` | VS Code-style Windows Setup Wizard (`9.8 MB`) — installs Cosmic, shortcuts & Python 3.13 deps |
 | `Cosmic-Setup-0.4.0.exe.sha256` | SHA-256 checksum to verify download integrity |
 | `freefall-update.json` + `.sig` | Ed25519-signed auto-update manifest |
 
@@ -74,7 +84,7 @@ Grab the latest release from **[Releases → v0.4.0](https://github.com/darkshad
    Get-FileHash .\Cosmic-Setup-0.4.0.exe -Algorithm SHA256
    ```
    Match the output against `Cosmic-Setup-0.4.0.exe.sha256`.
-3. Run `Cosmic-Setup-0.4.0.exe` *(if SmartScreen appears, click **More info → Run anyway**)*, paste your **Gemini API key** ([Google AI Studio](https://aistudio.google.com/apikey)), and complete quick voice onboarding.
+3. Run `Cosmic-Setup-0.4.0.exe` *(if SmartScreen appears, click **More info → Run anyway**)*, step through **License → Folder → Tasks → Install → Finish**, then paste your **Gemini API key** ([Google AI Studio](https://aistudio.google.com/apikey)).
 
 ---
 
@@ -98,7 +108,7 @@ Release installers contain **zero developer keys, history, or personal data**. E
 - `%USERPROFILE%\.freefall\` — personal profile & skill memory
 
 ## Code Signing Policy
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(application pending — current v0.4.0 is unsigned and verified via SHA-256 + Ed25519 manifest key `cosmic-2026-12`)*.
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(application pending — current v0.4.0 is verified via SHA-256 + Ed25519 manifest key `cosmic-2026-12`)*.
 
 - **Committers & Reviewers:** [`@darkshadow585`](https://github.com/darkshadow585)
 - **Approvers:** [`@darkshadow585`](https://github.com/darkshadow585)

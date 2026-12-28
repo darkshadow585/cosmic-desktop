@@ -610,161 +610,511 @@ namespace FreefallSetup
         }
     }
 
+    class VsCodeProgressBar : Control
+    {
+        private int _val;
+        public int Value
+        {
+            get { return _val; }
+            set { _val = Math.Max(0, Math.Min(100, value)); Invalidate(); }
+        }
+        public VsCodeProgressBar()
+        {
+            Size = new Size(460, 18);
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Rectangle outer = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (SolidBrush bg = new SolidBrush(Color.FromArgb(230, 230, 230)))
+                g.FillRectangle(bg, outer);
+            using (Pen border = new Pen(Color.FromArgb(188, 188, 188), 1f))
+                g.DrawRectangle(border, outer);
+            int fillW = (int)Math.Round((Width - 2) * (_val / 100.0));
+            if (fillW > 0)
+            {
+                Rectangle fr = new Rectangle(1, 1, fillW, Height - 2);
+                using (LinearGradientBrush green = new LinearGradientBrush(fr, Color.FromArgb(20, 198, 56), Color.FromArgb(6, 168, 38), 90f))
+                    g.FillRectangle(green, fr);
+                using (Pen gloss = new Pen(Color.FromArgb(95, 255, 255, 255), 1f))
+                    g.DrawLine(gloss, 1, 2, fillW, 2);
+            }
+        }
+    }
+
     class WizardForm : Form
     {
-        [DllImport("user32.dll")] static extern bool ReleaseCapture();
-        [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int m, int w, int l);
-        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
-
         private readonly InstallOptions _opts = new InstallOptions();
-        private readonly bool _autoStart;
-        private readonly int _previewPct;
-        private GlassProgressBar _prog;
-        private Label _statusLbl;
-        private Label _pctLbl;
-        private Label _errLbl;
-        private GlassButton _retryBtn;
-        private GlassButton _closeBtnErr;
+        private readonly bool _autoPreview;
+        private int _step;
         private bool _installing;
-        private bool _started;
+        private bool _installFinished;
 
-        public WizardForm(int initialStep, bool autoStart)
+        private Panel _headerPanel;
+        private Label _hdrTitle;
+        private Label _hdrSub;
+        private Panel _finishSidePanel;
+        private Panel _footerPanel;
+        private Button _backBtn;
+        private Button _nextBtn;
+        private Button _cancelBtn;
+
+        private Panel[] _pages = new Panel[5];
+        private RadioButton _acceptRadio;
+        private RadioButton _declineRadio;
+        private TextBox _dirBox;
+        private CheckBox _chkDesktop;
+        private CheckBox _chkStartMenu;
+        private CheckBox _chkStartup;
+        private Label _instStatus;
+        private Label _instPct;
+        private VsCodeProgressBar _instBar;
+        private TextBox _instLog;
+        private CheckBox _chkLaunchNow;
+
+        private const string MitLicenseText =
+            "MIT License\r\n\r\n" +
+            "Copyright (c) 2026 Cosmic Desktop Contributors (based on Freefall)\r\n\r\n" +
+            "Permission is hereby granted, free of charge, to any person obtaining a copy " +
+            "of this software and associated documentation files (the \"Software\"), to deal " +
+            "in the Software without restriction, including without limitation the rights " +
+            "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell " +
+            "copies of the Software, and to permit persons to whom the Software is " +
+            "furnished to do so, subject to the following conditions:\r\n\r\n" +
+            "The above copyright notice and this permission notice shall be included in all " +
+            "copies or substantial portions of the Software.\r\n\r\n" +
+            "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR " +
+            "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, " +
+            "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE " +
+            "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER " +
+            "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, " +
+            "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE " +
+            "SOFTWARE.";
+
+        public WizardForm(int initialStep, bool normalRun)
         {
-            _autoStart = autoStart;
-            _previewPct = initialStep == 2 ? 100 : (initialStep == 1 ? 64 : 38);
+            _autoPreview = !normalRun;
+            _step = Math.Max(0, Math.Min(4, initialStep));
             _opts.InstallDir = InstallerEngine.DefaultInstallDir();
             _opts.CreateDesktopShortcut = true;
             _opts.CreateStartMenuShortcut = true;
             _opts.LaunchOnStartup = false;
 
-            FormBorderStyle = FormBorderStyle.None;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = true;
             StartPosition = FormStartPosition.CenterScreen;
-            Size = new Size(428, 158);
-            BackColor = Color.FromArgb(7, 8, 11);
-            DoubleBuffered = true;
-            Text = "Cosmic Setup";
+            ClientSize = new Size(524, 376);
+            BackColor = Color.FromArgb(240, 240, 240);
+            Font = new Font("Segoe UI", 9f);
+            Text = "Setup - Cosmic Desktop";
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
-            int round = 2; // DWMWCP_ROUND
-            try { DwmSetWindowAttribute(Handle, 33, ref round, 4); } catch { }
-            int borderNone = unchecked((int)0xFFFFFFFE); // DWMWA_COLOR_NONE
-            try { DwmSetWindowAttribute(Handle, 34, ref borderNone, 4); } catch { }
+            BuildChrome();
+            BuildPages();
 
-            BuildCompactLayout();
-        }
-
-        private void DragWindow(object sender, MouseEventArgs e)
-        {
-            if (e.Button == MouseButtons.Left)
+            if (_autoPreview && _step == 3)
             {
-                ReleaseCapture();
-                SendMessage(Handle, 0xA1, 0x2, 0);
+                _instStatus.Text = "Installing packages and runtime components...";
+                _instPct.Text = "64%";
+                _instBar.Value = 64;
+                _instLog.Text =
+                    "Extracting Cosmic.exe (3.53 MB)...\r\n" +
+                    "Extracting freefall-windows.exe...\r\n" +
+                    "Copying bundled studio voice clips (18 files)...\r\n" +
+                    "Verifying Python 3.13 runtime environment...\r\n" +
+                    "Collecting httpx, websockets, Pillow, mcp, uvicorn...\r\n" +
+                    "Installing Cosmic brain_src package...\r\n" +
+                    "Creating Start Menu and Desktop shortcuts...";
+                _instLog.SelectionStart = _instLog.Text.Length;
             }
+            ShowStep(_step);
         }
 
-        private void BuildCompactLayout()
+        private void PaintCosmicEmblem(Graphics g, float cx, float cy, float scale, bool darkBg)
         {
-            Label closeBtn = new Label();
-            closeBtn.Text = "\u00D7";
-            closeBtn.Font = new Font("Segoe UI", 12f);
-            closeBtn.ForeColor = Color.FromArgb(148, 163, 184);
-            closeBtn.Size = new Size(28, 26);
-            closeBtn.Location = new Point(Width - 34, 8);
-            closeBtn.TextAlign = ContentAlignment.MiddleCenter;
-            closeBtn.Cursor = Cursors.Hand;
-            closeBtn.BackColor = Color.Transparent;
-            closeBtn.Click += delegate { if (!_installing) Close(); };
-            closeBtn.MouseEnter += delegate { closeBtn.ForeColor = Theme.Err; };
-            closeBtn.MouseLeave += delegate { closeBtn.ForeColor = Color.FromArgb(148, 163, 184); };
-            Controls.Add(closeBtn);
-
-            Label minBtn = new Label();
-            minBtn.Text = "\u2014";
-            minBtn.Font = new Font("Segoe UI", 8.8f);
-            minBtn.ForeColor = Color.FromArgb(148, 163, 184);
-            minBtn.Size = new Size(26, 26);
-            minBtn.Location = new Point(Width - 62, 8);
-            minBtn.TextAlign = ContentAlignment.MiddleCenter;
-            minBtn.Cursor = Cursors.Hand;
-            minBtn.BackColor = Color.Transparent;
-            minBtn.Click += delegate { WindowState = FormWindowState.Minimized; };
-            Controls.Add(minBtn);
-
-            Label titleLbl = new Label();
-            titleLbl.Text = "Cosmic Setup";
-            titleLbl.Font = new Font("Segoe UI", 12.2f, FontStyle.Bold);
-            titleLbl.ForeColor = Color.FromArgb(244, 245, 248);
-            titleLbl.BackColor = Color.Transparent;
-            titleLbl.Location = new Point(88, 34);
-            titleLbl.Size = new Size(260, 26);
-            titleLbl.UseMnemonic = false;
-            titleLbl.MouseDown += DragWindow;
-            Controls.Add(titleLbl);
-
-            _statusLbl = new Label();
-            _statusLbl.Text = _autoStart ? "Installing, please wait..." : "Installing Cosmic, please wait...";
-            _statusLbl.Font = new Font("Segoe UI", 9.0f, FontStyle.Regular);
-            _statusLbl.ForeColor = Color.FromArgb(164, 178, 200);
-            _statusLbl.BackColor = Color.Transparent;
-            _statusLbl.Location = new Point(89, 60);
-            _statusLbl.Size = new Size(264, 20);
-            _statusLbl.AutoEllipsis = true;
-            _statusLbl.UseMnemonic = false;
-            _statusLbl.MouseDown += DragWindow;
-            Controls.Add(_statusLbl);
-
-            _pctLbl = new Label();
-            _pctLbl.Text = _autoStart ? "0%" : (_previewPct + "%");
-            _pctLbl.Font = new Font("Segoe UI", 9.0f, FontStyle.Bold);
-            _pctLbl.ForeColor = Color.FromArgb(167, 223, 255);
-            _pctLbl.BackColor = Color.Transparent;
-            _pctLbl.Location = new Point(Width - 76, 60);
-            _pctLbl.Size = new Size(50, 20);
-            _pctLbl.TextAlign = ContentAlignment.MiddleRight;
-            _pctLbl.UseMnemonic = false;
-            Controls.Add(_pctLbl);
-
-            _prog = new GlassProgressBar();
-            _prog.Location = new Point(26, 106);
-            _prog.Size = new Size(Width - 52, 8);
-            _prog.Value = _autoStart ? 4 : _previewPct;
-            Controls.Add(_prog);
-
-            _errLbl = new Label();
-            _errLbl.Text = "";
-            _errLbl.Font = new Font("Segoe UI", 8.0f);
-            _errLbl.ForeColor = Theme.Err;
-            _errLbl.BackColor = Color.Transparent;
-            _errLbl.Location = new Point(26, 98);
-            _errLbl.Size = new Size(Width - 52, 22);
-            _errLbl.AutoEllipsis = true;
-            _errLbl.Visible = false;
-            Controls.Add(_errLbl);
-
-            _retryBtn = new GlassButton("Retry", true);
-            _retryBtn.Size = new Size(88, 30);
-            _retryBtn.Location = new Point(Width - 114, 118);
-            _retryBtn.Visible = false;
-            _retryBtn.Click += delegate { StartInstallAsync(); };
-            Controls.Add(_retryBtn);
-
-            _closeBtnErr = new GlassButton("Close", false);
-            _closeBtnErr.Size = new Size(78, 30);
-            _closeBtnErr.Location = new Point(Width - 200, 118);
-            _closeBtnErr.Visible = false;
-            _closeBtnErr.Click += delegate { Close(); };
-            Controls.Add(_closeBtnErr);
-
-            MouseDown += DragWindow;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            GraphicsState s1 = g.Save();
+            g.TranslateTransform(cx, cy);
+            g.RotateTransform(28f);
+            using (Pen pa = new Pen(darkBg ? Color.FromArgb(125, 211, 252) : Color.FromArgb(14, 74, 163), 2.3f * scale))
+                g.DrawEllipse(pa, -16f * scale, -6f * scale, 32f * scale, 12f * scale);
+            g.Restore(s1);
+            GraphicsState s2 = g.Save();
+            g.TranslateTransform(cx, cy);
+            g.RotateTransform(-28f);
+            using (Pen pb = new Pen(darkBg ? Color.FromArgb(245, 199, 122) : Color.FromArgb(184, 120, 32), 2.3f * scale))
+                g.DrawEllipse(pb, -16f * scale, -6f * scale, 32f * scale, 12f * scale);
+            g.Restore(s2);
+            using (SolidBrush core = new SolidBrush(darkBg ? Color.FromArgb(248, 251, 255) : Color.FromArgb(15, 23, 42)))
+                g.FillEllipse(core, cx - 3f * scale, cy - 3f * scale, 6f * scale, 6f * scale);
         }
 
-        protected override void OnShown(EventArgs e)
+        private void BuildChrome()
         {
-            base.OnShown(e);
-            if (_autoStart && !_started)
+            _headerPanel = new Panel();
+            _headerPanel.Location = new Point(0, 0);
+            _headerPanel.Size = new Size(ClientSize.Width, 64);
+            _headerPanel.BackColor = Color.White;
+            _headerPanel.Paint += delegate(object s, PaintEventArgs e)
             {
-                _started = true;
-                StartInstallAsync();
+                using (Pen div = new Pen(Color.FromArgb(212, 212, 212), 1f))
+                    e.Graphics.DrawLine(div, 0, _headerPanel.Height - 1, _headerPanel.Width, _headerPanel.Height - 1);
+                PaintCosmicEmblem(e.Graphics, _headerPanel.Width - 40f, 32f, 1.0f, false);
+            };
+            Controls.Add(_headerPanel);
+
+            _hdrTitle = new Label();
+            _hdrTitle.Location = new Point(24, 12);
+            _hdrTitle.Size = new Size(410, 22);
+            _hdrTitle.Font = new Font("Segoe UI", 10.5f, FontStyle.Bold);
+            _hdrTitle.ForeColor = Color.FromArgb(18, 24, 38);
+            _hdrTitle.BackColor = Color.White;
+            _headerPanel.Controls.Add(_hdrTitle);
+
+            _hdrSub = new Label();
+            _hdrSub.Location = new Point(36, 35);
+            _hdrSub.Size = new Size(400, 18);
+            _hdrSub.Font = new Font("Segoe UI", 8.8f);
+            _hdrSub.ForeColor = Color.FromArgb(72, 82, 98);
+            _hdrSub.BackColor = Color.White;
+            _headerPanel.Controls.Add(_hdrSub);
+
+            _finishSidePanel = new Panel();
+            _finishSidePanel.Location = new Point(0, 0);
+            _finishSidePanel.Size = new Size(164, ClientSize.Height - 48);
+            _finishSidePanel.BackColor = Color.FromArgb(13, 21, 38);
+            _finishSidePanel.Visible = false;
+            _finishSidePanel.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (LinearGradientBrush bg = new LinearGradientBrush(_finishSidePanel.ClientRectangle,
+                    Color.FromArgb(16, 26, 48), Color.FromArgb(9, 13, 24), 125f))
+                    e.Graphics.FillRectangle(bg, _finishSidePanel.ClientRectangle);
+                PaintCosmicEmblem(e.Graphics, 82f, 118f, 2.0f, true);
+                using (Font f = new Font("Segoe UI", 14f, FontStyle.Bold))
+                    TextRenderer.DrawText(e.Graphics, "Cosmic", f, new Rectangle(0, 166, 164, 28), Color.White,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                using (Font f2 = new Font("Segoe UI", 8.2f))
+                    TextRenderer.DrawText(e.Graphics, "Version " + InstallerEngine.AppVersion, f2, new Rectangle(0, 194, 164, 20),
+                        Color.FromArgb(156, 178, 208), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            };
+            Controls.Add(_finishSidePanel);
+
+            _footerPanel = new Panel();
+            _footerPanel.Location = new Point(0, ClientSize.Height - 48);
+            _footerPanel.Size = new Size(ClientSize.Width, 48);
+            _footerPanel.BackColor = Color.FromArgb(240, 240, 240);
+            _footerPanel.Paint += delegate(object s, PaintEventArgs e)
+            {
+                using (Pen div = new Pen(Color.FromArgb(212, 212, 212), 1f))
+                    e.Graphics.DrawLine(div, 0, 0, _footerPanel.Width, 0);
+            };
+            Controls.Add(_footerPanel);
+
+            _backBtn = new Button();
+            _backBtn.Text = "< Back";
+            _backBtn.Size = new Size(78, 26);
+            _backBtn.Location = new Point(ClientSize.Width - 266, 11);
+            _backBtn.UseVisualStyleBackColor = true;
+            _backBtn.Click += delegate { if (_step > 0 && !_installing) ShowStep(_step - 1); };
+            _footerPanel.Controls.Add(_backBtn);
+
+            _nextBtn = new Button();
+            _nextBtn.Text = "Next >";
+            _nextBtn.Size = new Size(80, 26);
+            _nextBtn.Location = new Point(ClientSize.Width - 182, 11);
+            _nextBtn.UseVisualStyleBackColor = true;
+            _nextBtn.Click += OnNextClicked;
+            _footerPanel.Controls.Add(_nextBtn);
+
+            _cancelBtn = new Button();
+            _cancelBtn.Text = "Cancel";
+            _cancelBtn.Size = new Size(78, 26);
+            _cancelBtn.Location = new Point(ClientSize.Width - 92, 11);
+            _cancelBtn.UseVisualStyleBackColor = true;
+            _cancelBtn.Click += delegate { if (!_installing) Close(); };
+            _footerPanel.Controls.Add(_cancelBtn);
+        }
+
+        private Panel NewBodyPage(bool fullHeight)
+        {
+            Panel p = new Panel();
+            p.BackColor = fullHeight ? Color.White : Color.FromArgb(240, 240, 240);
+            if (fullHeight)
+            {
+                p.Location = new Point(164, 0);
+                p.Size = new Size(ClientSize.Width - 164, ClientSize.Height - 48);
+            }
+            else
+            {
+                p.Location = new Point(0, 64);
+                p.Size = new Size(ClientSize.Width, ClientSize.Height - 112);
+            }
+            p.Visible = false;
+            Controls.Add(p);
+            return p;
+        }
+
+        private void BuildPages()
+        {
+            // Step 0: License Agreement
+            Panel p0 = NewBodyPage(false);
+            Label l0 = new Label();
+            l0.Text = "Please read the following License Agreement. You must accept the terms of this agreement before continuing with the installation.";
+            l0.Location = new Point(26, 14);
+            l0.Size = new Size(472, 34);
+            p0.Controls.Add(l0);
+
+            TextBox licBox = new TextBox();
+            licBox.Multiline = true;
+            licBox.ReadOnly = true;
+            licBox.ScrollBars = ScrollBars.Vertical;
+            licBox.BackColor = Color.White;
+            licBox.Location = new Point(26, 52);
+            licBox.Size = new Size(472, 148);
+            licBox.Font = new Font("Consolas", 8.2f);
+            licBox.Text = MitLicenseText;
+            p0.Controls.Add(licBox);
+
+            _acceptRadio = new RadioButton();
+            _acceptRadio.Text = "I accept the agreement";
+            _acceptRadio.Location = new Point(26, 208);
+            _acceptRadio.Size = new Size(260, 22);
+            _acceptRadio.Checked = true;
+            _acceptRadio.CheckedChanged += delegate { if (_step == 0) _nextBtn.Enabled = _acceptRadio.Checked; };
+            p0.Controls.Add(_acceptRadio);
+
+            _declineRadio = new RadioButton();
+            _declineRadio.Text = "I do not accept the agreement";
+            _declineRadio.Location = new Point(26, 231);
+            _declineRadio.Size = new Size(260, 22);
+            p0.Controls.Add(_declineRadio);
+            _pages[0] = p0;
+
+            // Step 1: Select Destination Location
+            Panel p1 = NewBodyPage(false);
+            Label l1 = new Label();
+            l1.Text = "Setup will install Cosmic Desktop into the following folder.";
+            l1.Location = new Point(26, 24);
+            l1.Size = new Size(472, 22);
+            p1.Controls.Add(l1);
+
+            Label l1b = new Label();
+            l1b.Text = "To continue, click Next. If you would like to select a different folder, click Browse.";
+            l1b.Location = new Point(26, 50);
+            l1b.Size = new Size(472, 22);
+            l1b.ForeColor = Color.FromArgb(64, 72, 84);
+            p1.Controls.Add(l1b);
+
+            _dirBox = new TextBox();
+            _dirBox.Location = new Point(26, 86);
+            _dirBox.Size = new Size(376, 24);
+            _dirBox.Text = _opts.InstallDir;
+            p1.Controls.Add(_dirBox);
+
+            Button browseBtn = new Button();
+            browseBtn.Text = "Browse...";
+            browseBtn.Location = new Point(410, 84);
+            browseBtn.Size = new Size(88, 26);
+            browseBtn.UseVisualStyleBackColor = true;
+            browseBtn.Click += delegate
+            {
+                using (FolderBrowserDialog fbd = new FolderBrowserDialog())
+                {
+                    fbd.SelectedPath = Directory.Exists(_dirBox.Text) ? _dirBox.Text : InstallerEngine.DefaultInstallDir();
+                    fbd.Description = "Select destination folder for Cosmic Desktop";
+                    if (fbd.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(fbd.SelectedPath))
+                        _dirBox.Text = Path.Combine(fbd.SelectedPath, "Cosmic");
+                }
+            };
+            p1.Controls.Add(browseBtn);
+
+            Label spInfo = new Label();
+            spInfo.Text = "At least 180 MB of free disk space is required (includes Python 3.13 runtime & packages).";
+            spInfo.Location = new Point(26, 224);
+            spInfo.Size = new Size(472, 22);
+            spInfo.ForeColor = Color.FromArgb(82, 92, 108);
+            p1.Controls.Add(spInfo);
+            _pages[1] = p1;
+
+            // Step 2: Select Additional Tasks
+            Panel p2 = NewBodyPage(false);
+            Label l2 = new Label();
+            l2.Text = "Select the additional tasks you would like Setup to perform while installing Cosmic Desktop, then click Next.";
+            l2.Location = new Point(26, 20);
+            l2.Size = new Size(472, 36);
+            p2.Controls.Add(l2);
+
+            _chkDesktop = new CheckBox();
+            _chkDesktop.Text = "Create a desktop icon";
+            _chkDesktop.Location = new Point(40, 72);
+            _chkDesktop.Size = new Size(420, 24);
+            _chkDesktop.Checked = true;
+            p2.Controls.Add(_chkDesktop);
+
+            _chkStartMenu = new CheckBox();
+            _chkStartMenu.Text = "Create a Start Menu shortcut";
+            _chkStartMenu.Location = new Point(40, 104);
+            _chkStartMenu.Size = new Size(420, 24);
+            _chkStartMenu.Checked = true;
+            p2.Controls.Add(_chkStartMenu);
+
+            _chkStartup = new CheckBox();
+            _chkStartup.Text = "Launch Cosmic automatically when Windows starts";
+            _chkStartup.Location = new Point(40, 136);
+            _chkStartup.Size = new Size(420, 24);
+            _chkStartup.Checked = false;
+            p2.Controls.Add(_chkStartup);
+            _pages[2] = p2;
+
+            // Step 3: Installing (VS Code-style green progress bar + rolling package log)
+            Panel p3 = NewBodyPage(false);
+            _instStatus = new Label();
+            _instStatus.Text = "Preparing to install Cosmic Desktop...";
+            _instStatus.Location = new Point(26, 18);
+            _instStatus.Size = new Size(410, 20);
+            _instStatus.AutoEllipsis = true;
+            p3.Controls.Add(_instStatus);
+
+            _instPct = new Label();
+            _instPct.Text = "0%";
+            _instPct.Location = new Point(442, 18);
+            _instPct.Size = new Size(56, 20);
+            _instPct.TextAlign = ContentAlignment.MiddleRight;
+            _instPct.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+            _instPct.ForeColor = Color.FromArgb(6, 146, 34);
+            p3.Controls.Add(_instPct);
+
+            _instBar = new VsCodeProgressBar();
+            _instBar.Location = new Point(26, 44);
+            _instBar.Size = new Size(472, 18);
+            p3.Controls.Add(_instBar);
+
+            _instLog = new TextBox();
+            _instLog.Multiline = true;
+            _instLog.ReadOnly = true;
+            _instLog.ScrollBars = ScrollBars.Vertical;
+            _instLog.BackColor = Color.White;
+            _instLog.Location = new Point(26, 76);
+            _instLog.Size = new Size(472, 168);
+            _instLog.Font = new Font("Consolas", 8.2f);
+            p3.Controls.Add(_instLog);
+            _pages[3] = p3;
+
+            // Step 4: Completing the Setup Wizard
+            Panel p4 = NewBodyPage(true);
+            Label fTitle = new Label();
+            fTitle.Text = "Completing the Cosmic Desktop\r\nSetup Wizard";
+            fTitle.Location = new Point(28, 28);
+            fTitle.Size = new Size(308, 52);
+            fTitle.Font = new Font("Segoe UI", 12.5f, FontStyle.Bold);
+            fTitle.ForeColor = Color.FromArgb(18, 24, 38);
+            p4.Controls.Add(fTitle);
+
+            Label fBody = new Label();
+            fBody.Text = "Setup has finished installing Cosmic Desktop on your computer. The application may be launched by selecting the installed shortcuts.\r\n\r\nClick Finish to exit Setup.";
+            fBody.Location = new Point(28, 92);
+            fBody.Size = new Size(304, 86);
+            fBody.ForeColor = Color.FromArgb(52, 62, 76);
+            p4.Controls.Add(fBody);
+
+            _chkLaunchNow = new CheckBox();
+            _chkLaunchNow.Text = "Launch Cosmic Desktop";
+            _chkLaunchNow.Location = new Point(28, 198);
+            _chkLaunchNow.Size = new Size(280, 24);
+            _chkLaunchNow.Checked = true;
+            p4.Controls.Add(_chkLaunchNow);
+            _pages[4] = p4;
+        }
+
+        private void ShowStep(int step)
+        {
+            _step = step;
+            for (int i = 0; i < _pages.Length; i++) _pages[i].Visible = (i == step);
+            bool isFinish = (step == 4);
+            _headerPanel.Visible = !isFinish;
+            _finishSidePanel.Visible = isFinish;
+
+            if (step == 0)
+            {
+                _hdrTitle.Text = "License Agreement";
+                _hdrSub.Text = "Please read the following important information before continuing.";
+                _backBtn.Visible = false;
+                _nextBtn.Text = "Next >";
+                _nextBtn.Enabled = _acceptRadio.Checked;
+                _cancelBtn.Enabled = true;
+            }
+            else if (step == 1)
+            {
+                _hdrTitle.Text = "Select Destination Location";
+                _hdrSub.Text = "Where should Cosmic Desktop be installed?";
+                _backBtn.Visible = true;
+                _backBtn.Enabled = true;
+                _nextBtn.Text = "Next >";
+                _nextBtn.Enabled = true;
+                _cancelBtn.Enabled = true;
+            }
+            else if (step == 2)
+            {
+                _hdrTitle.Text = "Select Additional Tasks";
+                _hdrSub.Text = "Which additional tasks should be performed?";
+                _backBtn.Visible = true;
+                _backBtn.Enabled = true;
+                _nextBtn.Text = "Install";
+                _nextBtn.Enabled = true;
+                _cancelBtn.Enabled = true;
+            }
+            else if (step == 3)
+            {
+                _hdrTitle.Text = "Installing";
+                _hdrSub.Text = "Please wait while Setup installs Cosmic Desktop on your computer.";
+                _backBtn.Visible = true;
+                _backBtn.Enabled = false;
+                _nextBtn.Text = "Next >";
+                _nextBtn.Enabled = false;
+                _cancelBtn.Enabled = !_installing;
+            }
+            else
+            {
+                _backBtn.Visible = false;
+                _nextBtn.Text = "Finish";
+                _nextBtn.Enabled = true;
+                _cancelBtn.Enabled = false;
+            }
+            AcceptButton = _nextBtn;
+        }
+
+        private void OnNextClicked(object sender, EventArgs e)
+        {
+            if (_step == 0)
+            {
+                if (!_acceptRadio.Checked) return;
+                ShowStep(1);
+            }
+            else if (_step == 1)
+            {
+                string d = (_dirBox.Text ?? "").Trim();
+                if (string.IsNullOrEmpty(d))
+                {
+                    MessageBox.Show(this, "Please select a valid installation folder.", "Cosmic Setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                _opts.InstallDir = d;
+                ShowStep(2);
+            }
+            else if (_step == 2)
+            {
+                _opts.CreateDesktopShortcut = _chkDesktop.Checked;
+                _opts.CreateStartMenuShortcut = _chkStartMenu.Checked;
+                _opts.LaunchOnStartup = _chkStartup.Checked;
+                ShowStep(3);
+                if (!_autoPreview) StartInstallAsync();
+            }
+            else if (_step == 4)
+            {
+                if (_chkLaunchNow.Checked && !_autoPreview) LaunchInstalledCosmicAndExit();
+                else Close();
             }
         }
 
@@ -788,14 +1138,11 @@ namespace FreefallSetup
         private void StartInstallAsync()
         {
             _installing = true;
-            _errLbl.Visible = false;
-            _retryBtn.Visible = false;
-            _closeBtnErr.Visible = false;
-            _prog.Visible = true;
-            _statusLbl.ForeColor = Color.FromArgb(164, 178, 200);
-            _statusLbl.Text = "Installing, please wait...";
-            _prog.Value = 4;
-            _pctLbl.Text = "4%";
+            _installFinished = false;
+            _cancelBtn.Enabled = false;
+            _instLog.Clear();
+            _instBar.Value = 4;
+            _instPct.Text = "4%";
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -808,9 +1155,10 @@ namespace FreefallSetup
                             BeginInvoke((MethodInvoker)delegate
                             {
                                 int clamped = Math.Max(0, Math.Min(100, pct));
-                                if (_prog != null) _prog.Value = clamped;
-                                if (_pctLbl != null) _pctLbl.Text = clamped + "%";
-                                if (_statusLbl != null) _statusLbl.Text = msg;
+                                _instBar.Value = clamped;
+                                _instPct.Text = clamped + "%";
+                                _instStatus.Text = msg;
+                                _instLog.AppendText(msg + "\r\n");
                             });
                         }
                     });
@@ -819,18 +1167,10 @@ namespace FreefallSetup
                         BeginInvoke((MethodInvoker)delegate
                         {
                             _installing = false;
-                            if (_prog != null) _prog.Value = 100;
-                            if (_pctLbl != null) _pctLbl.Text = "100%";
-                            if (_statusLbl != null) { _statusLbl.ForeColor = Theme.Ok; _statusLbl.Text = "Launching Cosmic..."; }
-                            System.Windows.Forms.Timer launchTimer = new System.Windows.Forms.Timer();
-                            launchTimer.Interval = 380;
-                            launchTimer.Tick += delegate
-                            {
-                                launchTimer.Stop();
-                                launchTimer.Dispose();
-                                LaunchInstalledCosmicAndExit();
-                            };
-                            launchTimer.Start();
+                            _installFinished = true;
+                            _instBar.Value = 100;
+                            _instPct.Text = "100%";
+                            ShowStep(4);
                         });
                     }
                 }
@@ -841,82 +1181,29 @@ namespace FreefallSetup
                         BeginInvoke((MethodInvoker)delegate
                         {
                             _installing = false;
-                            if (_prog != null) _prog.Visible = false;
-                            if (_statusLbl != null) { _statusLbl.ForeColor = Theme.Err; _statusLbl.Text = "Installation failed."; }
-                            if (_pctLbl != null) _pctLbl.Text = "";
-                            if (_errLbl != null) { _errLbl.Text = ex.Message; _errLbl.Visible = true; }
-                            if (_retryBtn != null) _retryBtn.Visible = true;
-                            if (_closeBtnErr != null) _closeBtnErr.Visible = true;
+                            _cancelBtn.Enabled = true;
+                            _backBtn.Enabled = true;
+                            _instStatus.ForeColor = Color.FromArgb(185, 28, 28);
+                            _instStatus.Text = "Installation failed.";
+                            _instLog.AppendText("ERROR: " + ex.Message + "\r\n");
+                            MessageBox.Show(this, ex.Message, "Cosmic Setup Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                         });
                     }
                 }
             });
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-
-            // Matte obsidian base (#07080B -> #0B0E16)
-            using (LinearGradientBrush bg = new LinearGradientBrush(ClientRectangle, Color.FromArgb(12, 15, 22), Color.FromArgb(7, 8, 11), 135f))
-                g.FillRectangle(bg, ClientRectangle);
-
-            // Soft ice-blue atmospheric vignette behind logo
-            using (GraphicsPath aura = new GraphicsPath())
-            {
-                aura.AddEllipse(-30, -30, 190, 190);
-                using (PathGradientBrush pgb = new PathGradientBrush(aura))
-                {
-                    pgb.CenterColor = Color.FromArgb(34, 125, 211, 252);
-                    pgb.SurroundColors = new Color[] { Color.Transparent };
-                    g.FillPath(pgb, aura);
-                }
-            }
-
-            // Razor-thin top hairline sheen (ice-blue -> solar-gold)
-            using (LinearGradientBrush topSheen = new LinearGradientBrush(new Rectangle(0, 0, Width, 2), Color.FromArgb(125, 211, 252), Color.FromArgb(245, 199, 122), 0f))
-                g.FillRectangle(topSheen, 0, 0, Width, 2);
-
-            // Compact 48x48 rounded emblem badge with interlocking orbital rings (zero stars)
-            Rectangle badge = new Rectangle(26, 30, 48, 48);
-            using (GraphicsPath bp = Theme.RoundedRect(badge, 12))
-            {
-                using (SolidBrush bb = new SolidBrush(Color.FromArgb(14, 18, 28))) g.FillPath(bb, bp);
-                using (Pen bpen = new Pen(Color.FromArgb(72, 125, 211, 252), 1f)) g.DrawPath(bpen, bp);
-            }
-            GraphicsState st1 = g.Save();
-            g.TranslateTransform(50f, 54f);
-            g.RotateTransform(28f);
-            using (Pen ra = new Pen(Color.FromArgb(125, 211, 252), 2.2f))
-                g.DrawEllipse(ra, -16f, -6f, 32f, 12f);
-            g.Restore(st1);
-            GraphicsState st2 = g.Save();
-            g.TranslateTransform(50f, 54f);
-            g.RotateTransform(-28f);
-            using (Pen rb = new Pen(Color.FromArgb(245, 199, 122), 2.2f))
-                g.DrawEllipse(rb, -16f, -6f, 32f, 12f);
-            g.Restore(st2);
-            using (SolidBrush core = new SolidBrush(Color.FromArgb(248, 251, 255)))
-                g.FillEllipse(core, 47f, 51f, 6f, 6f);
-
-            // Hairline border around frameless popup for crisp contrast over any desktop window
-            using (Pen rim = new Pen(Color.FromArgb(32, 255, 255, 255), 1f))
-                g.DrawRectangle(rim, 0, 0, Width - 1, Height - 1);
-
-            // Footer caption beneath progress bar
-            if (!_errLbl.Visible)
-            {
-                using (Font ff = new Font("Segoe UI", 7.8f))
-                    TextRenderer.DrawText(g, "v" + InstallerEngine.AppVersion + "  ·  Cosmic will open automatically when finished", ff, new Point(26, 124), Color.FromArgb(110, 122, 144), TextFormatFlags.NoPrefix);
-            }
+            if (_installing && !_installFinished) { e.Cancel = true; return; }
+            base.OnFormClosing(e);
         }
 
         public void CaptureScreenshot(string outPath)
         {
             Show();
             Application.DoEvents();
-            Thread.Sleep(220);
+            Thread.Sleep(240);
             Application.DoEvents();
             using (Bitmap bmp = new Bitmap(Width, Height, PixelFormat.Format32bppArgb))
             {
