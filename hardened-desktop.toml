@@ -1,0 +1,28 @@
+# Hardened Windows Desktop & Dark Shadow configuration for Freefall.
+# Pass via: freefall serve --config hardened-desktop.toml
+#       or: freefall mcp --config hardened-desktop.toml
+
+# Lock all traffic (planner, decider, STT, grounder, Live) to localhost/offline only.
+local_only = true
+
+# Local vision model via Ollama (fast GUI-capable model tuned for norm1000 coords).
+# Installed for fast laptop CPU/iGPU execution: qwen3-vl:2b-instruct (~1.9 GB).
+# For higher accuracy when more RAM is free, pull Freefall's default: `ollama pull qwen3-vl:4b-instruct`.
+provider = "ollama:qwen3-vl:2b-instruct"
+decider = "local"
+stt = "off"
+live_provider = "fake:fixture"
+grounder = ""
+
+# Safety & desktop performance tuning.
+dry_run = true
+confirmations = true
+drive_allowed = false
+risk_check = "mutating"
+risk_fast_path = true
+max_edge = 1280
+fps = 2.0
+max_turns = 6
+max_seconds = 180.0
+app_notes = false
+log_sessions = false

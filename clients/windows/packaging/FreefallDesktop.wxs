@@ -1,0 +1,70 @@
+<!--
+  Freefall Desktop Studio for Windows (Phase 6 Commercial Installer):
+  Bundles the native Rust + Edge WebView2 Desktop App (`bin\freefall-ui.exe`),
+  CLI engine (`bin\freefall-windows.exe`), and PSF-signed embeddable CPython
+  brain into a single per-machine MSI with Start Menu + Desktop shortcuts.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package
+      Name="Freefall Desktop"
+      Manufacturer="Freefall"
+      Version="$(var.Version)"
+      UpgradeCode="94E1B24C-7D58-4F92-8B1E-2C41F8A06D31"
+      Scope="perMachine"
+      Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Freefall Desktop is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/walidboulanouar/freefall" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/walidboulanouar/freefall/issues" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Freefall Desktop" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="Staged" Directory="INSTALLFOLDER">
+      <Files Include="$(var.StageDir)\**" />
+    </ComponentGroup>
+
+    <Component Id="PathEntry" Directory="INSTALLFOLDER" Guid="2D9A7C14-4E53-4B09-9A72-8F3C6E10B422">
+      <Environment Id="FreefallDesktopPath" Name="PATH" Value="[INSTALLFOLDER]bin" Permanent="no" Part="last" Action="set" System="yes" />
+    </Component>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="DesktopStartMenuEntry" Guid="7C3F8E12-6A41-4D89-B2E5-1F94A0C3D611">
+        <Shortcut Id="FreefallDesktopStart"
+                  Name="Freefall Desktop"
+                  Description="Launch Freefall Desktop Studio (Voice + Autonomous Windows Operator)"
+                  Target="[INSTALLFOLDER]bin\freefall-ui.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\FreefallDesktop" Name="StartMenuEntry" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcutEntry" Guid="A84D1E9B-5F27-4C63-8E11-9D2B7A4F5028">
+        <Shortcut Id="FreefallDesktopIcon"
+                  Name="Freefall Desktop"
+                  Description="Launch Freefall Desktop Studio"
+                  Target="[INSTALLFOLDER]bin\freefall-ui.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\FreefallDesktop" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Freefall Desktop" Level="1">
+      <ComponentGroupRef Id="Staged" />
+      <ComponentRef Id="PathEntry" />
+      <ComponentRef Id="DesktopStartMenuEntry" />
+      <ComponentRef Id="DesktopShortcutEntry" />
+    </Feature>
+
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+                 Value="Freefall Desktop Studio is installed in [INSTALLFOLDER]. Launch 'Freefall Desktop' from your Start menu or Desktop."
+                 After="CostFinalize"
+                 Sequence="ui" />
+  </Package>
+</Wix>
