@@ -135,7 +135,7 @@ class Executor:
             body_val = text_val.rstrip("\r\n")
             trail_enters = len(text_val) - len(body_val)
             paste_fn = getattr(self.backend, "paste_text", None)
-            if callable(paste_fn) and body_val and (len(body_val) >= 24 or "\n" in body_val):
+            if callable(paste_fn) and body_val and (len(body_val) >= 12 or "\n" in body_val):
                 if not self.killswitch.stopped and paste_fn(body_val):
                     res.events = [OSEvent("unicode", text=body_val)]
                     if trail_enters > 0:

@@ -30,6 +30,35 @@ MAX_SOM_ELEMENTS = 56
 MAX_CHROME_ELEMENTS = 8
 CHROME_Y_CUTOFF = 88  # top ~88px on 720p/768p screens is usually browser tabs + toolbar
 
+# Never assign clickable #N badges to window-control chrome or YouTube player watermarks:
+# a single stale #N click on these minimizes/closes the active window or hijacks playback.
+_EXCLUDED_SOM_LABELS = frozenset(
+    {
+        "minimize",
+        "maximize",
+        "restore",
+        "restore down",
+        "close",
+        "system",
+        "channel watermark",
+        "चैनल का वॉटरमार्क",
+        "close tab",
+    }
+)
+
+
+def _is_excluded_som_element(role: str, label: str, y: int) -> bool:
+    low = " ".join((label or "").strip().lower().split())
+    if not low:
+        return False
+    if low in _EXCLUDED_SOM_LABELS:
+        return True
+    if "watermark" in low or "वॉटरमार्क" in low:
+        return True
+    if y < 52 and role.lower() in {"button", "axbutton"} and low in {"minimize", "maximize", "close", "restore"}:
+        return True
+    return False
+
 
 @dataclass(frozen=True)
 class SoMElement:
@@ -150,6 +179,8 @@ class SoMIndex:
             label = _clean_label(c)
             if not label and role not in TEXT_ROLES:
                 continue
+            if _is_excluded_som_element(role, label, y):
+                continue
             if any(abs(cx - sx) <= 12 and abs(cy - sy) <= 12 for sx, sy in seen_centers):
                 continue
             seen_centers.append((cx, cy))
@@ -188,9 +219,39 @@ class SoMIndex:
             self.reused += 1
             return self.current
 
+        # Stable ID Pinning: on the SAME active window/page, preserve existing #N numbers by
+        # (role, normalized label) so dynamic hover bars / popups / banners never shift an old
+        # #N into a different control while the model is thinking.
+        prev_ids: dict[tuple[str, str], int] = {}
+        if self.current is not None and window_key and self.current.window_key == window_key:
+            for prev_el in self.current.elements:
+                key = (prev_el.role.lower(), prev_el.label.lower()[:40])
+                if key not in prev_ids:
+                    prev_ids[key] = prev_el.num
+
+        assigned: list[tuple[int, dict[str, Any]]] = []
+        used_nums: set[int] = set()
+        unassigned: list[dict[str, Any]] = []
+        for r in selected:
+            key = (r["role"].lower(), r["label"].lower()[:40])
+            old_num = prev_ids.get(key)
+            if old_num is not None and 1 <= old_num <= max(self.max_items, len(selected) + 8) and old_num not in used_nums:
+                used_nums.add(old_num)
+                assigned.append((old_num, r))
+            else:
+                unassigned.append(r)
+        next_num = 1
+        for r in unassigned:
+            while next_num in used_nums:
+                next_num += 1
+            used_nums.add(next_num)
+            assigned.append((next_num, r))
+            next_num += 1
+        assigned.sort(key=lambda pair: pair[0])
+
         elements = tuple(
             SoMElement(
-                num=i + 1,
+                num=num,
                 x=r["x"],
                 y=r["y"],
                 w=r["w"],
@@ -201,7 +262,7 @@ class SoMIndex:
                 label=r["label"],
                 is_chrome=r["is_chrome"],
             )
-            for i, r in enumerate(selected)
+            for num, r in assigned
         )
         snap = SoMSnapshot(
             fingerprint=fp,

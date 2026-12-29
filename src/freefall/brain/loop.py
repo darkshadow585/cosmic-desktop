@@ -2494,6 +2494,19 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
+        # Adaptive high-res vision boost: keep MEDIA_RESOLUTION_LOW on normal turns (fast!),
+        # and automatically escalate to MEDIA_RESOLUTION_HIGH ONLY after a missed click or on
+        # dense micro-grids / pure-canvas surfaces for pixel-exact localization.
+        if images:
+            wants_hi = bool(
+                self._last_turn_no_change
+                or re.search(r"\b(?:microgrid|dense\s+grid|tiny|small\s+unlabeled|canvas|B\d{2})\b", self.task or "", re.I)
+            )
+            hi_res = "MEDIA_RESOLUTION_HIGH" if wants_hi else None
+            if callable(getattr(self.provider, "set_next_media_resolution", None)):
+                self.provider.set_next_media_resolution(hi_res)
+            elif hasattr(self.provider, "next_media_resolution"):
+                self.provider.next_media_resolution = hi_res
         stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
         line_start: float | None = None
         stopped = False
@@ -2998,7 +3011,8 @@ class Brain:
                     else:
                         self.feedback.append(
                             f"No visible screen change after {cmd.as_written}. "
-                            "Verify the target position or try a different control."
+                            'On dynamic/shifting pages where #N IDs move, use click_text "Exact Button Label" '
+                            "or pixel click X Y directly on the button instead of repeating press #N."
                         )
             self._last_mutating_cmd = None
         self._last_turn_no_change = no_change
@@ -3123,13 +3137,18 @@ class Brain:
             return None
         task = self.task or ""
         # Extract explicit post-condition literal quotes (e.g. `once 'Status: Verified' is visible`,
-        # `named 'CosmicAuditTest'`, `open the 'Mouse pointer and touch' settings page`).
+        # `named 'CosmicAuditTest'`, `open the 'Mouse pointer and touch' settings page`,
+        # or `type 'Calculated Total: 1375' ... ctrl+s` / `replace 'Beta' with 'CosmicV4' ... save`).
+        need_save = bool(re.search(r"\b(?:save|ctrl\+s)\b", task, re.I))
         targets: list[str] = []
-        for pat in (
+        pats = [
             r"(?:once|until|verify|confirm|shows?)\s+['\"]([^'\"]{3,60})['\"]",
             r"(?:named|called|folder|rename(?:d)?\s+to)\s+['\"]([^'\"]{3,60})['\"]",
             r"open\s+the\s+['\"]([^'\"]{3,60})['\"]\s+(?:settings\s+)?page",
-        ):
+        ]
+        if need_save:
+            pats.append(r"(?:type|replace\s+['\"][^'\"]{1,40}['\"]\s+with)\s+['\"]([^'\"]{3,60})['\"]")
+        for pat in pats:
             for m in re.finditer(pat, task, re.I):
                 val = m.group(1).strip()
                 if val and val not in targets:
@@ -3138,9 +3157,13 @@ class Brain:
             return None
         if re.search(r"\b(?:report|tell|state|what\s+is)\b", task, re.I) and len((summary or "").strip()) < 12:
             return None
-        need_save = bool(re.search(r"\b(?:save|ctrl\+s)\b", task, re.I))
         if need_save and "press" not in self._run_verbs:
             return None
+        # If task asked to replace old text -> new text, verify old text is no longer present!
+        replaced_away = [
+            m.group(1).strip()
+            for m in re.finditer(r"replace\s+['\"]([^'\"]{2,40})['\"]\s+with\s+['\"][^'\"]+['\"]", task, re.I)
+        ]
         corpus_parts: list[str] = []
         has_unsaved_star = False
         for el in table.elements.values():
@@ -3154,6 +3177,8 @@ class Brain:
         if has_unsaved_star:
             return None
         corpus = "\n".join(corpus_parts).casefold()
+        if any(old.casefold() in corpus for old in replaced_away if old):
+            return None
         if all(t.casefold() in corpus for t in targets):
             return 0.96
         return None

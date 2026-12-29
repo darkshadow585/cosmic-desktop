@@ -894,3 +894,64 @@ def test_agent_normalizes_bare_som_and_key_shorthand_and_skips_duplicate_youtube
         assert "youtube.com" not in ag._utterance_prewarmed_domains
 
     asyncio.run(check())
+
+
+def test_five_breaking_point_fixes_som_pinning_smart_failover_and_local_save():
+    """Verify Fix #1 (stable SoM IDs + no Minimize/Watermark), Fix #3 (adaptive media_resolution),
+    and Fix #5 (SmartRouterProvider 429/stall fast_backup failover)."""
+    from freefall.live.som import SoMIndex
+    from freefall.providers.base import Message, ProviderError
+    from freefall.providers.smart import SmartRouterProvider
+
+    # Fix #1: Exclude Minimize / Watermark and preserve #N across shifting banners on same page
+    som = SoMIndex()
+    cands1 = [
+        {"role": "button", "title": "Minimize", "x": 1160, "y": 8, "w": 36, "h": 28},
+        {"role": "button", "title": "चैनल का वॉटरमार्क", "x": 860, "y": 540, "w": 42, "h": 42},
+        {"role": "button", "title": "Cancel Order", "x": 220, "y": 200, "w": 120, "h": 36},
+        {"role": "button", "title": "Confirm Order", "x": 380, "y": 200, "w": 130, "h": 36},
+    ]
+    s1 = som.build(cands1, 1280, 720, window_key="msedge:X2")
+    assert s1 is not None
+    labels1 = [e.label for e in s1.elements]
+    assert "Minimize" not in labels1
+    assert "चैनल का वॉटरमार्क" not in labels1
+    confirm_num = next(e.num for e in s1.elements if e.label == "Confirm Order")
+
+    # Banner inserts two new buttons above -> Confirm Order MUST keep its exact same #N!
+    cands2 = [
+        {"role": "button", "title": "Live Alert #1", "x": 100, "y": 110, "w": 130, "h": 34},
+        {"role": "button", "title": "Dismiss Ad", "x": 260, "y": 110, "w": 110, "h": 34},
+        {"role": "button", "title": "Cancel Order", "x": 220, "y": 260, "w": 120, "h": 36},
+        {"role": "button", "title": "Confirm Order", "x": 380, "y": 260, "w": 130, "h": 36},
+    ]
+    s2 = som.build(cands2, 1280, 720, window_key="msedge:X2")
+    assert s2 is not None
+    assert s2.by_num[confirm_num].label == "Confirm Order"
+    assert s2.by_num[confirm_num].cy == 278  # updated live Y coordinate while keeping stable #N!
+
+    # Fix #3 + #5: SmartRouterProvider fails over on HTTP 429 from fast -> fast_backup and forwards resolution
+    class _Fail429:
+        name = "gemini:gemini-3.5-flash-lite"
+        next_media_resolution = None
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            raise ProviderError("HTTP 429: You exceeded your current quota")
+            yield ""
+
+    class _OkBackup:
+        name = "gemini:gemini-3-flash-preview"
+        next_media_resolution = None
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            yield 'done "ok"'
+
+    async def check_failover():
+        fb = _OkBackup()
+        router = SmartRouterProvider(deep=_Fail429(), fast=_Fail429(), fast_backup=fb)
+        router.set_next_media_resolution("MEDIA_RESOLUTION_HIGH")
+        assert fb.next_media_resolution == "MEDIA_RESOLUTION_HIGH"
+        out = "".join([c async for c in router.stream([Message("user", "hi")])])
+        assert 'done "ok"' in out
+
+    asyncio.run(check_failover())

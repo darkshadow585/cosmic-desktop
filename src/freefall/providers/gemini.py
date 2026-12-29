@@ -152,6 +152,7 @@ class GeminiProvider:
         # Flash models think by default; for a control loop latency matters more.
         self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
         self.media_resolution = media_resolution
+        self.next_media_resolution: str | None = None
         self.timing = StreamTiming()
 
     async def stream(
@@ -167,12 +168,14 @@ class GeminiProvider:
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
         self.timing = StreamTiming()
+        active_res = self.next_media_resolution or self.media_resolution
+        self.next_media_resolution = None
         payload = build_payload(
             messages,
             images,
             max_tokens,
             self.thinking,
-            media_resolution=self.media_resolution,
+            media_resolution=active_res,
         )
         dropped: list[str] = []
         while True:
