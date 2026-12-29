@@ -286,16 +286,27 @@ def ws_logger() -> logging.Logger:
 
 
 async def serve(host, port, cfg):
+    from contextlib import AsyncExitStack
+
+    from ..live.interactions_webrtc import WebRTCBridge, take_webrtc_bridge_config
+
     hub = Hub(cfg, owner_token=take_owner_token())
     path = socket_path(port)
-    async with listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger()):
+    webrtc_cfg = take_webrtc_bridge_config()
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(
+            listen(hub.websocket, host, port, max_size=8 << 20, origins=[None], logger=ws_logger())
+        )
+        if webrtc_cfg is not None:
+            w_port, w_token = webrtc_cfg
+            await stack.enter_async_context(WebRTCBridge(w_port, w_token, host="127.0.0.1"))
         if sys.platform == "win32":
             control = await _start_windows_control(hub, path)
         else:
             control = await asyncio.start_unix_server(hub.control, path)
-        async with control:
-            try:
-                await asyncio.Future()
-            finally:
-                # Before the control server closes: it would wait for them.
-                await hub.cancel_control()
+        await stack.enter_async_context(control)
+        try:
+            await asyncio.Future()
+        finally:
+            # Before the control server closes: it would wait for them.
+            await hub.cancel_control()

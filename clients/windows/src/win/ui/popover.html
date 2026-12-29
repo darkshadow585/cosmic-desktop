@@ -1680,6 +1680,7 @@
             </div>
             <div id="appRow" style="display:none"><select id="appSelect" class="select-in"></select></div>
             <label class="toggle-row"><span>Spoken voice replies</span><input id="liveSpeakToggle" type="checkbox" checked /></label>
+            <label class="toggle-row"><span>Direct WebRTC audio <span id="webrtcBadge" class="status-badge" style="margin-left:6px;font-size:10px">Idle</span></span><input id="liveWebrtcToggle" type="checkbox" checked /></label>
           </div>
 
           <div class="set-card">
@@ -4094,9 +4095,12 @@
   function animate() {
     if (capsuleMode && !document.hidden) {
       const now = performance.now(), t = now * 0.001;
-      const live = Boolean(snap && (snap.live_active || snap.listening || snap.live_agent_speaking));
+      const rtcLv = CosmicWebRTC.getLevels();
+      const live = Boolean((snap && (snap.live_active || snap.listening || snap.live_agent_speaking)) || rtcLv.active);
       const busy = Boolean(snap && snap.active_task);
-      const targetLv = snap ? (snap.live_agent_speaking ? 0.80 : Math.max(0.10, Math.min(1, Number(snap.mic_level) || 0.16))) : 0.12;
+      const targetLv = rtcLv.active
+        ? Math.max(0.12, Math.min(1, rtcLv.agentSpeaking ? Math.max(0.55, rtcLv.agent) : Math.max(rtcLv.mic, 0.14)))
+        : (snap ? (snap.live_agent_speaking ? 0.80 : Math.max(0.10, Math.min(1, Number(snap.mic_level) || 0.16))) : 0.12);
       smoothLv += (targetLv - smoothLv) * 0.18;
       $("shell").classList.toggle("orb-live", live || busy);
       CapsuleOrbDance.draw(capOrbCtx, capOrbCanvas.width, capOrbCanvas.height, t, smoothLv, live, busy);
@@ -4108,9 +4112,12 @@
         else CosmicGenesis.frame(now);
       } else {
         const t = now * 0.001;
-        const targetLv = snap ? (snap.live_agent_speaking ? 0.66 : Math.max(0.08, Math.min(1, Number(snap.mic_level) || 0.12))) : 0.10;
+        const rtcLv = CosmicWebRTC.getLevels();
+        const targetLv = rtcLv.active
+          ? Math.max(0.10, Math.min(1, rtcLv.agentSpeaking ? Math.max(0.50, rtcLv.agent) : Math.max(rtcLv.mic, 0.12)))
+          : (snap ? (snap.live_agent_speaking ? 0.66 : Math.max(0.08, Math.min(1, Number(snap.mic_level) || 0.12))) : 0.10);
         smoothLv += (targetLv - smoothLv) * 0.15;
-        const voiceOn = Boolean(snap && (snap.live_active || snap.listening));
+        const voiceOn = Boolean((snap && (snap.live_active || snap.listening)) || rtcLv.active);
         if (activeView === "home") {
           HomeDotOrb.draw(homeOrbCtx, homeOrbCanvas.width, homeOrbCanvas.height, t, smoothLv);
         } else {
@@ -4511,6 +4518,28 @@
       }
     }
     $("liveSpeakToggle").checked = s.live_speak !== false;
+    if ($("liveWebrtcToggle")) $("liveWebrtcToggle").checked = s.live_webrtc !== false;
+    CosmicWebRTC.syncBridge(s.webrtc_bridge_port, s.webrtc_bridge_token);
+    const rtcBadge = $("webrtcBadge");
+    if (rtcBadge) {
+      const rtcOn = isLive && (s.live_provider || "").startsWith("gemini-webrtc:");
+      if (rtcOn) {
+        rtcBadge.textContent = s.webrtc_rtt_ms ? `UDP · ${s.webrtc_rtt_ms}ms` : "UDP Opus";
+        rtcBadge.classList.add("ok");
+      } else if (isLive) {
+        rtcBadge.textContent = "WS · WASAPI";
+        rtcBadge.classList.remove("ok");
+      } else if (s.live_webrtc === false) {
+        rtcBadge.textContent = "Off";
+        rtcBadge.classList.remove("ok");
+      } else if (CosmicWebRTC.isBridgeOpen()) {
+        rtcBadge.textContent = "Ready";
+        rtcBadge.classList.add("ok");
+      } else {
+        rtcBadge.textContent = "Idle";
+        rtcBadge.classList.remove("ok");
+      }
+    }
     const fillSel = (el, list, cur) => { el.replaceChildren(); for (const it of list || []) { const o = document.createElement("option"); o.value = it.id; o.textContent = it.label; o.selected = it.id === cur; el.appendChild(o); } };
     fillSel($("modelSelect"), s.models, s.brain_provider);
     fillSel($("deciderSelect"), s.decider_options, s.brain_decider);
@@ -4806,6 +4835,7 @@
   document.querySelectorAll("#modeTabs .seg-btn").forEach(b => b.onclick = () => { UISound.tap(); post({ type: "set_mode", mode: b.dataset.mode }); });
   $("appSelect").onchange = e => post({ type: "set_private_app", app: e.target.value });
   $("liveSpeakToggle").onchange = e => post({ type: "set_live_mode", on: Boolean(snap?.live_active), speak: e.target.checked });
+  if ($("liveWebrtcToggle")) $("liveWebrtcToggle").onchange = e => post({ type: "set_live_webrtc", on: e.target.checked });
   $("toggleApiVisBtn").onclick = () => { const i = $("apiKeyInput"), sh = i.type === "password"; i.type = sh ? "text" : "password"; $("toggleApiVisBtn").textContent = sh ? "Hide" : "Show"; };
   $("saveApiKeyBtn").onclick = () => { const k = $("apiKeyInput").value.trim(); if (!k) return; UISound.done(); post({ type: "save_api_key", vendor: $("apiVendorSelect").value, key: k }); $("apiKeyInput").value = ""; };
   $("startupToggle").onchange = e => { UISound.toggle(e.target.checked); post({ type: "set_launch_on_startup", on: e.target.checked }); };
@@ -5098,6 +5128,320 @@
       else $("obVoiceHiBtn").click();
     }
   });
+
+  /* ── Stage 3: Direct Chromium WebRTC Media Engine (UDP/SRTP Opus + AEC3 + "events" DataChannel) ── */
+  const CosmicWebRTC = (() => {
+    let bridgePort = null, bridgeToken = null, ws = null, reconnectTimer = null;
+    let pc = null, clientDc = null, serverDc = null, localStream = null, remoteAudioEl = null;
+    let activeSid = null, statsTimer = null, bargeTimer = null;
+    let audioCtx = null, micAnalyser = null, remAnalyser = null, micBuf = null, remBuf = null;
+    let tConnectStart = 0, iceConnMs = null;
+
+    function wsSend(obj) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify(obj)); } catch (_) {}
+      }
+    }
+
+    function sendDcPayload(payload) {
+      const ch = (serverDc && serverDc.readyState === "open")
+        ? serverDc
+        : (clientDc && clientDc.readyState === "open" ? clientDc : null);
+      if (!ch) return false;
+      try {
+        ch.send(typeof payload === "string" ? payload : JSON.stringify(payload));
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function cleanupPeer(keepMic, notifyComplete) {
+      if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+      if (bargeTimer) { clearTimeout(bargeTimer); bargeTimer = null; }
+      if (notifyComplete) sendDcPayload({ event_type: "interaction.complete" });
+      if (clientDc) { try { clientDc.onmessage = null; clientDc.close(); } catch (_) {} clientDc = null; }
+      if (serverDc) { try { serverDc.onmessage = null; serverDc.close(); } catch (_) {} serverDc = null; }
+      if (pc) {
+        try {
+          pc.ontrack = null; pc.ondatachannel = null;
+          pc.oniceconnectionstatechange = null; pc.onconnectionstatechange = null;
+          pc.close();
+        } catch (_) {}
+        pc = null;
+      }
+      if (remoteAudioEl) {
+        try { remoteAudioEl.pause(); remoteAudioEl.srcObject = null; } catch (_) {}
+      }
+      remAnalyser = null; remBuf = null;
+      if (!keepMic) {
+        if (localStream) {
+          try { localStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+          localStream = null;
+        }
+        micAnalyser = null; micBuf = null;
+        if (audioCtx) { try { audioCtx.close(); } catch (_) {} audioCtx = null; }
+        activeSid = null;
+      }
+    }
+
+    function attachAnalyser(stream, isRemote) {
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        if (!audioCtx || audioCtx.state === "closed") audioCtx = new AC();
+        if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+        const src = audioCtx.createMediaStreamSource(stream);
+        const an = audioCtx.createAnalyser();
+        an.fftSize = 256;
+        an.smoothingTimeConstant = 0.65;
+        src.connect(an);
+        if (isRemote) { remAnalyser = an; remBuf = new Uint8Array(an.fftSize); }
+        else { micAnalyser = an; micBuf = new Uint8Array(an.fftSize); }
+      } catch (_) {}
+    }
+
+    function sampleEnergy(an, buf) {
+      if (!an || !buf) return 0;
+      try {
+        an.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i] - 128) / 128;
+          sum += v * v;
+        }
+        return Math.min(1, Math.sqrt(sum / buf.length) * 3.8);
+      } catch (_) {
+        return 0;
+      }
+    }
+
+    function handleDcMessage(sid, raw) {
+      if (sid !== activeSid) return;
+      try {
+        const text = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
+        const parsed = JSON.parse(text);
+        wsSend({ type: "webrtc.event", session_id: sid, payload: parsed });
+      } catch (_) {}
+    }
+
+    async function handleStart(sid, speak, renegotiate) {
+      tConnectStart = performance.now();
+      iceConnMs = null;
+      cleanupPeer(Boolean(renegotiate && localStream), false);
+      activeSid = sid;
+      try {
+        if (!localStream || localStream.getAudioTracks().every(t => t.readyState !== "live")) {
+          localStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              channelCount: 1,
+            },
+          });
+          attachAnalyser(localStream, false);
+        }
+        pc = new RTCPeerConnection({ iceServers: [] });
+        for (const track of localStream.getAudioTracks()) pc.addTrack(track, localStream);
+        clientDc = pc.createDataChannel("events", { ordered: true });
+        clientDc.onmessage = e => handleDcMessage(sid, e.data);
+
+        pc.ondatachannel = e => {
+          const ch = e.channel;
+          if (!ch) return;
+          if (ch.label === "events" || !serverDc) {
+            serverDc = ch;
+            ch.onmessage = m => handleDcMessage(sid, m.data);
+          }
+        };
+
+        pc.ontrack = e => {
+          if (e.track && e.track.kind === "audio") {
+            const remStream = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([e.track]);
+            if (!remoteAudioEl) {
+              remoteAudioEl = document.createElement("audio");
+              remoteAudioEl.autoplay = true;
+              remoteAudioEl.playsInline = true;
+              remoteAudioEl.style.display = "none";
+              document.body.appendChild(remoteAudioEl);
+            }
+            remoteAudioEl.muted = (speak === false);
+            remoteAudioEl.volume = 1.0;
+            remoteAudioEl.srcObject = remStream;
+            remoteAudioEl.play().catch(() => {});
+            attachAnalyser(remStream, true);
+          }
+        };
+
+        pc.oniceconnectionstatechange = () => {
+          if (!pc || activeSid !== sid) return;
+          const st = pc.iceConnectionState;
+          if ((st === "connected" || st === "completed") && iceConnMs === null) {
+            iceConnMs = Math.round(performance.now() - tConnectStart);
+          } else if (st === "failed" || st === "closed") {
+            wsSend({ type: "webrtc.closed", session_id: sid, reason: `ice_${st}` });
+          }
+        };
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await new Promise(resolve => {
+          if (!pc || pc.iceGatheringState === "complete") return resolve();
+          const timer = setTimeout(resolve, 260);
+          pc.onicegatheringstatechange = () => {
+            if (!pc || pc.iceGatheringState === "complete") { clearTimeout(timer); resolve(); }
+          };
+        });
+        if (!pc || activeSid !== sid) return;
+        wsSend({ type: "webrtc.offer", session_id: sid, offer_sdp: pc.localDescription.sdp });
+      } catch (err) {
+        cleanupPeer(false, false);
+        wsSend({ type: "webrtc.error", session_id: sid, error: String(err?.message || err || "WebRTC init failed") });
+      }
+    }
+
+    async function handleAnswer(sid, answerSdp) {
+      if (!pc || activeSid !== sid) return;
+      try {
+        await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+        // Wait for server "events" DataChannel (or client DC + 150ms grace) to open.
+        await new Promise((resolve, reject) => {
+          const deadline = setTimeout(() => reject(new Error("WebRTC DataChannel open timeout")), 10000);
+          let grace = null;
+          const finish = () => {
+            clearTimeout(deadline);
+            if (grace) clearTimeout(grace);
+            resolve();
+          };
+          const check = () => {
+            if (!pc || activeSid !== sid) { clearTimeout(deadline); return reject(new Error("cancelled")); }
+            if (serverDc && serverDc.readyState === "open") return finish();
+            if (clientDc && clientDc.readyState === "open" && !grace) {
+              grace = setTimeout(finish, 180);
+            }
+          };
+          if (clientDc) clientDc.addEventListener("open", check, { once: true });
+          const origOnDc = pc.ondatachannel;
+          pc.ondatachannel = e => {
+            if (origOnDc) origOnDc(e);
+            if (serverDc) {
+              if (serverDc.readyState === "open") check();
+              else serverDc.addEventListener("open", check, { once: true });
+            }
+          };
+          check();
+        });
+        if (!pc || activeSid !== sid) return;
+        const dcMs = Math.round(performance.now() - tConnectStart);
+        const maxMsg = pc.sctp ? pc.sctp.maxMessageSize : null;
+        wsSend({ type: "webrtc.ready", session_id: sid, ice_ms: iceConnMs, dc_ms: dcMs, max_msg: maxMsg });
+
+        if (statsTimer) clearInterval(statsTimer);
+        statsTimer = setInterval(async () => {
+          if (!pc || activeSid !== sid) return;
+          try {
+            const st = await pc.getStats();
+            let rttMs = null, jitterMs = null, packetsSent = 0, packetsRecv = 0;
+            st.forEach(r => {
+              if (r.type === "candidate-pair" && (r.state === "succeeded" || r.nominated) && r.currentRoundTripTime != null) {
+                rttMs = Math.round(r.currentRoundTripTime * 1000);
+              } else if (r.type === "outbound-rtp" && r.kind === "audio") {
+                packetsSent = r.packetsSent || 0;
+              } else if (r.type === "inbound-rtp" && r.kind === "audio") {
+                packetsRecv = r.packetsReceived || 0;
+                if (r.jitter != null) jitterMs = Math.round(r.jitter * 1000);
+              }
+            });
+            wsSend({ type: "webrtc.stats", session_id: sid, rtt_ms: rttMs, jitter_ms: jitterMs, packets_sent: packetsSent, packets_recv: packetsRecv });
+            post({ type: "webrtc_stats", rtt_ms: rttMs, peer_connected: true });
+          } catch (_) {}
+        }, 2500);
+      } catch (err) {
+        cleanupPeer(false, false);
+        wsSend({ type: "webrtc.error", session_id: sid, error: String(err?.message || err || "WebRTC answer failed") });
+      }
+    }
+
+    function connectBridge() {
+      if (!bridgePort || !bridgeToken) return;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+      const myPort = bridgePort, myTok = bridgeToken;
+      try {
+        const sock = new WebSocket(`ws://127.0.0.1:${myPort}/webrtc?token=${encodeURIComponent(myTok)}`);
+        ws = sock;
+        sock.onopen = () => {
+          if (ws !== sock) return;
+          wsSend({ type: "webrtc.hello", version: 1 });
+          post({ type: "webrtc_stats", rtt_ms: null, peer_connected: true });
+        };
+        sock.onmessage = ev => {
+          if (ws !== sock) return;
+          let msg;
+          try { msg = JSON.parse(String(ev.data || "")); } catch (_) { return; }
+          if (!msg || typeof msg !== "object") return;
+          if (msg.type === "webrtc.start") {
+            handleStart(msg.session_id, msg.speak !== false, false);
+          } else if (msg.type === "webrtc.renegotiate") {
+            handleStart(msg.session_id, msg.speak !== false, true);
+          } else if (msg.type === "webrtc.answer") {
+            handleAnswer(msg.session_id, msg.answer_sdp);
+          } else if (msg.type === "webrtc.event") {
+            if (msg.session_id === activeSid) sendDcPayload(msg.payload);
+          } else if (msg.type === "webrtc.barge_in") {
+            if (msg.session_id === activeSid && remoteAudioEl) {
+              remoteAudioEl.volume = 0.0;
+              if (bargeTimer) clearTimeout(bargeTimer);
+              bargeTimer = setTimeout(() => { if (remoteAudioEl) remoteAudioEl.volume = 1.0; }, Number(msg.mute_ms) || 240);
+            }
+          } else if (msg.type === "webrtc.stop") {
+            if (!msg.session_id || msg.session_id === activeSid) cleanupPeer(false, true);
+          }
+        };
+        sock.onclose = () => {
+          if (ws !== sock) return;
+          ws = null;
+          cleanupPeer(false, false);
+          post({ type: "webrtc_stats", rtt_ms: null, peer_connected: false });
+          if (bridgePort === myPort && bridgeToken === myTok) {
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(connectBridge, 1400);
+          }
+        };
+        sock.onerror = () => {};
+      } catch (_) {}
+    }
+
+    function syncBridge(port, token) {
+      if (!port || !token) {
+        if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+        bridgePort = null; bridgeToken = null;
+        return;
+      }
+      if (port === bridgePort && token === bridgeToken) {
+        if (!ws || ws.readyState === WebSocket.CLOSED) connectBridge();
+        return;
+      }
+      bridgePort = port; bridgeToken = token;
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+      if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+      connectBridge();
+    }
+
+    function getLevels() {
+      if (!pc || !activeSid) return { active: false, mic: 0, agent: 0, agentSpeaking: false };
+      const mic = sampleEnergy(micAnalyser, micBuf);
+      const agent = sampleEnergy(remAnalyser, remBuf);
+      return { active: true, mic, agent, agentSpeaking: agent > 0.08 };
+    }
+
+    return {
+      syncBridge,
+      getLevels,
+      isBridgeOpen: () => Boolean(ws && ws.readyState === WebSocket.OPEN),
+      isActive: () => Boolean(pc && activeSid),
+    };
+  })();
 
   window.chrome?.webview?.addEventListener("message", ev => { if (ev.data && typeof ev.data === "object") render(ev.data); });
   applyTheme(curTheme); applyMotion(curMotion); setObStep(-1); updateObVisibility();

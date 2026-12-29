@@ -1183,7 +1183,15 @@ pub struct PopoverSnapshot {
     pub token_saver: bool,
     pub live_active: bool,
     pub live_speak: bool,
+    #[serde(default)]
+    pub live_webrtc: bool,
     pub live_provider: String,
+    #[serde(default)]
+    pub webrtc_bridge_port: Option<u16>,
+    #[serde(default)]
+    pub webrtc_bridge_token: Option<String>,
+    #[serde(default)]
+    pub webrtc_rtt_ms: Option<u32>,
     pub live_user_text: Option<String>,
     pub live_agent_text: Option<String>,
     pub live_user_speaking: bool,
@@ -1390,6 +1398,13 @@ pub enum JsAction {
     SetWakeWordOnly { on: bool },
     SetTokenSaver { on: bool },
     SetLiveMode { on: bool, speak: Option<bool> },
+    SetLiveWebrtc { on: bool },
+    WebrtcStats {
+        #[serde(default)]
+        rtt_ms: Option<u32>,
+        #[serde(default)]
+        peer_connected: bool,
+    },
     SetVisibleToCapture { on: bool },
     SetConfirmations { on: bool },
     SetMemory { text: String },
@@ -1424,6 +1439,8 @@ pub struct PersistedUiPrefs {
     pub wake_word_only: Option<bool>,
     pub token_saver: Option<bool>,
     pub live_speak: Option<bool>,
+    #[serde(default)]
+    pub live_webrtc: Option<bool>,
     pub mode: Option<String>,
     pub confirmations: Option<bool>,
     pub memory_text: Option<String>,
@@ -2691,11 +2708,18 @@ mod liquid_aura_tests {
             ui_widgets: Some(true),
             ui_motion: Some("balanced".into()),
             pinned_prompts: Some(vec!["Organize Downloads".into(), "Open YouTube".into()]),
+            live_webrtc: Some(true),
             ..PersistedUiPrefs::default()
         };
         let raw = serde_json::to_string(&full).unwrap();
         let back: PersistedUiPrefs = serde_json::from_str(&raw).unwrap();
         assert_eq!(back, full);
+
+        let act1: JsAction = serde_json::from_str(r#"{"type":"set_live_webrtc","on":false}"#).unwrap();
+        assert!(matches!(act1, JsAction::SetLiveWebrtc { on: false }));
+        let act2: JsAction =
+            serde_json::from_str(r#"{"type":"webrtc_stats","rtt_ms":142,"peer_connected":true}"#).unwrap();
+        assert!(matches!(act2, JsAction::WebrtcStats { rtt_ms: Some(142), peer_connected: true }));
     }
 
     #[test]

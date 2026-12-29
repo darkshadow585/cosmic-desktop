@@ -2339,7 +2339,10 @@ class Session:
     @classmethod
     def _mark_live_dead(cls, spec: str, reason: str) -> None:
         low = reason.lower()
-        if any(tok in low for tok in ("quota", "1011", "429", "404", "not found", "no longer available")):
+        if any(
+            tok in low
+            for tok in ("quota", "1011", "429", "too_many_requests", "rate_limit", "404", "not found", "no longer available")
+        ):
             cls._DEAD_LIVE_MODELS[spec] = time.monotonic() + cls._DEAD_LIVE_TTL_S
 
     @classmethod
@@ -2425,6 +2428,8 @@ class Session:
                 extra_kw: dict[str, Any] = {"silence_ms": cfg.live_silence_ms}
                 if candidate.startswith(("gemini-stt:", "gemini-transcribe:")):
                     extra_kw["wake_word"] = cfg.wake_word
+                elif candidate.startswith("gemini-webrtc:"):
+                    extra_kw["speak"] = speak
                 backend = make_backend(candidate, cfg, **extra_kw)
                 grounder = None
                 if cfg.grounder:

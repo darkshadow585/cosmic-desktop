@@ -35,6 +35,7 @@ LIVE_VENDORS = {
     "gemini-stt": "gemini_stt",
     "gemini-transcribe": "gemini_stt",
     "gemini-duplex": "interactions",
+    "gemini-webrtc": "interactions_webrtc",
     "openai-realtime": "openai",
     "realtime": "openai",
     "openai": "openai",
@@ -71,6 +72,17 @@ FALLBACKS: dict[tuple[str, str], tuple[str, ...]] = {
     ),
     ("interactions", "gemini-live-duplex-1"): (
         "gemini-live:gemini-live-1",
+        "gemini-live:gemini-4-live",
+        "gemini-live:gemini-3.8-live",
+        "gemini-live:gemini-2.5-flash-native-audio-latest",
+    ),
+    ("interactions_webrtc", "gemini-live-duplex-1"): (
+        "gemini-webrtc:gemini-live-1",
+        "gemini-live:gemini-4-live",
+        "gemini-live:gemini-3.8-live",
+        "gemini-live:gemini-2.5-flash-native-audio-latest",
+    ),
+    ("interactions_webrtc", "gemini-live-1"): (
         "gemini-live:gemini-4-live",
         "gemini-live:gemini-3.8-live",
         "gemini-live:gemini-2.5-flash-native-audio-latest",

@@ -399,6 +399,7 @@ struct WorkerPrefs {
     wake_word_only: bool,
     token_saver: bool,
     live_speak: bool,
+    live_webrtc: bool,
     memory_text: String,
     colab_url: String,
     colab_model: String,
@@ -603,6 +604,10 @@ struct RuntimeHistory {
     status_color: String,
     live_active: bool,
     live_provider: String,
+    webrtc_bridge_port: Option<u16>,
+    webrtc_bridge_token: Option<String>,
+    webrtc_peer_connected: bool,
+    webrtc_rtt_ms: Option<u32>,
     live_user_text: Option<String>,
     live_agent_text: Option<String>,
     live_user_speaking: bool,
@@ -709,6 +714,7 @@ fn worker_main(
         wake_word_only: saved.wake_word_only.unwrap_or(true),
         token_saver: saved.token_saver.unwrap_or(true),
         live_speak: saved.live_speak.unwrap_or(true),
+        live_webrtc: saved.live_webrtc.unwrap_or(true),
         memory_text: saved
             .memory_text
             .unwrap_or_else(|| "Session working memory active".into()),
@@ -783,6 +789,10 @@ fn worker_main(
         status_color: "#F59E0B".into(),
         live_active: false,
         live_provider: String::new(),
+        webrtc_bridge_port: None,
+        webrtc_bridge_token: None,
+        webrtc_peer_connected: false,
+        webrtc_rtt_ms: None,
         live_user_text: None,
         live_agent_text: None,
         live_user_speaking: false,
@@ -1041,6 +1051,19 @@ fn worker_main(
                         }
                         emit_snap(&ui_tx, &prefs, &rt, is_speaking(&listening_flag), cached_apps(&apps_cache), &skills_cache, &app_notes_cache, &profile_cache);
                     }
+                    JsAction::SetLiveWebrtc { on } => {
+                        prefs.live_webrtc = on;
+                        persist_worker_prefs(prefs_path.as_deref(), &prefs);
+                        emit_snap(&ui_tx, &prefs, &rt, is_speaking(&listening_flag), cached_apps(&apps_cache), &skills_cache, &app_notes_cache, &profile_cache);
+                    }
+                    JsAction::WebrtcStats { rtt_ms, peer_connected } => {
+                        let changed = rt.webrtc_peer_connected != peer_connected || rt.webrtc_rtt_ms != rtt_ms;
+                        rt.webrtc_peer_connected = peer_connected;
+                        rt.webrtc_rtt_ms = rtt_ms;
+                        if changed {
+                            emit_snap(&ui_tx, &prefs, &rt, is_speaking(&listening_flag), cached_apps(&apps_cache), &skills_cache, &app_notes_cache, &profile_cache);
+                        }
+                    }
                     JsAction::SetLiveMode { on, speak } => {
                         if let Some(sp) = speak {
                             prefs.live_speak = sp;
@@ -1052,16 +1075,31 @@ fn worker_main(
                                 rt.error_note = Some("Gemini API key (GEMINI_API_KEY) or linked Colab Omni GPU is required for Live Duplex mode.".into());
                             } else if let Some(c) = session_client.as_mut() {
                                 rt.error_note = None;
-                                if prefs.live_speak && speaker.is_none() {
-                                    match SpeakerPlayer::start() {
-                                        Ok(p) => {
-                                            if let Ok(mut slot) = speaker_tx_slot.lock() {
-                                                *slot = Some(p.sender());
+                                let want_webrtc = prefs.live_webrtc
+                                    && prefs.live_speak
+                                    && prefs.has_gemini
+                                    && !has_colab_live
+                                    && rt.webrtc_peer_connected;
+                                if want_webrtc {
+                                    // WebView2 Chromium WebRTC owns mic + speaker directly (AEC3 + Opus UDP).
+                                    if let Some(m) = mic.take() {
+                                        m.stop();
+                                    }
+                                    if let Some(sp) = speaker.as_ref() {
+                                        sp.clear();
+                                    }
+                                } else {
+                                    if prefs.live_speak && speaker.is_none() {
+                                        match SpeakerPlayer::start() {
+                                            Ok(p) => {
+                                                if let Ok(mut slot) = speaker_tx_slot.lock() {
+                                                    *slot = Some(p.sender());
+                                                }
+                                                echo_guard = Some(p.echo_guard());
+                                                speaker = Some(p);
                                             }
-                                            echo_guard = Some(p.echo_guard());
-                                            speaker = Some(p);
+                                            Err(e) => rt.error_note = Some(e),
                                         }
-                                        Err(e) => rt.error_note = Some(e),
                                     }
                                 }
                                 live_gate.reset();
@@ -1071,7 +1109,7 @@ fn worker_main(
                                     vad_cooldown_until = None;
                                     persist_worker_prefs(prefs_path.as_deref(), &prefs);
                                 }
-                                if mic.is_none() {
+                                if !want_webrtc && mic.is_none() {
                                     start_ptt(&mut mic, &audio_tx, &ui_tx, &listening_flag, &mut rt, &prefs);
                                 }
                                 c.reset_stopped();
@@ -1080,8 +1118,13 @@ fn worker_main(
                                 if matches!(c.capture_once(), Ok(true)) {
                                     capture_live = true;
                                 }
-                                let live_opt = (!prefs.colab_url.is_empty() && prefs.colab_use_live)
-                                    .then(|| format!("colab-omni:{}", prefs.colab_model));
+                                let live_opt = if !prefs.colab_url.is_empty() && prefs.colab_use_live {
+                                    Some(format!("colab-omni:{}", prefs.colab_model))
+                                } else if want_webrtc {
+                                    Some("gemini-webrtc:gemini-live-duplex-1".to_string())
+                                } else {
+                                    None
+                                };
                                 if let Err(e) = c.send_live_start(live_opt.as_deref(), prefs.live_speak) {
                                     rt.error_note = Some(e);
                                 } else {
@@ -1109,6 +1152,7 @@ fn worker_main(
                             }
                             live_gate.reset();
                             rt.live_active = false;
+                            rt.webrtc_rtt_ms = None;
                             rt.live_user_text = None;
                             rt.live_agent_text = None;
                             rt.live_user_speaking = false;
@@ -2459,6 +2503,53 @@ fn worker_main(
                         let was_active = rt.active.is_some();
                         let speaking_now = is_speaking(&listening_flag);
                         track_runtime_event(&ev, &mut rt, &prefs, &ui_tx, speaking_now);
+                        if let BrainEvent::LiveState(ls) = &ev {
+                            let is_webrtc = ls
+                                .provider
+                                .as_deref()
+                                .unwrap_or("")
+                                .starts_with("gemini-webrtc:");
+                            if ls.on {
+                                if is_webrtc {
+                                    if let Some(m) = mic.take() {
+                                        m.stop();
+                                    }
+                                    if let Some(sp) = speaker.as_ref() {
+                                        sp.clear();
+                                    }
+                                } else {
+                                    // Automatic fallback to WebSocket Live: ensure Stage 2 WASAPI audio is active.
+                                    if prefs.live_speak && speaker.is_none() {
+                                        match SpeakerPlayer::start() {
+                                            Ok(p) => {
+                                                if let Ok(mut slot) = speaker_tx_slot.lock() {
+                                                    *slot = Some(p.sender());
+                                                }
+                                                echo_guard = Some(p.echo_guard());
+                                                speaker = Some(p);
+                                            }
+                                            Err(e) => rt.error_note = Some(e),
+                                        }
+                                    }
+                                    if mic.is_none() {
+                                        start_ptt(&mut mic, &audio_tx, &ui_tx, &listening_flag, &mut rt, &prefs);
+                                        listening_flag.store(false, Ordering::Relaxed);
+                                    }
+                                }
+                            } else {
+                                rt.webrtc_rtt_ms = None;
+                                if let Some(sp) = speaker.as_ref() {
+                                    sp.clear();
+                                }
+                                if !prefs.continuous_listen && !ptt_held {
+                                    if let Some(m) = mic.take() {
+                                        m.stop();
+                                    }
+                                    listening_flag.store(false, Ordering::Relaxed);
+                                    let _ = ui_tx.send(WorkerToUi::ListeningChanged(false));
+                                }
+                            }
+                        }
                         let became_idle = matches!(
                             &ev,
                             BrainEvent::Error(_)
@@ -2831,7 +2922,7 @@ fn launch_brain_and_session(
     } else {
         ""
     };
-    let cmd = brain::ui_serve_command(
+    let mut cmd = brain::ui_serve_command(
         python,
         repo,
         addr,
@@ -2852,6 +2943,20 @@ fn launch_brain_and_session(
         &colab_live_provider,
         fallback_live_provider,
     );
+    if !local_only
+        && let (Ok(w_addr), Ok(w_token)) = (brain::free_loopback_port(), owner::random_hex())
+    {
+        brain::attach_webrtc_bridge(&mut cmd, w_addr.port(), &w_token);
+        rt.webrtc_bridge_port = Some(w_addr.port());
+        rt.webrtc_bridge_token = Some(w_token);
+        rt.webrtc_peer_connected = false;
+        rt.webrtc_rtt_ms = None;
+    } else {
+        rt.webrtc_bridge_port = None;
+        rt.webrtc_bridge_token = None;
+        rt.webrtc_peer_connected = false;
+        rt.webrtc_rtt_ms = None;
+    }
     let started = StartedBrain::start_cancellable(cmd, addr, brain::START_WAIT, shutdown_flag)?;
     let url = owner::url(addr);
     let client = open_ui_session(&url, Some(&token), prefs, monitor, ui_tx, listening_flag, speaker_tx_slot, rt)?;
@@ -3126,7 +3231,11 @@ fn push_snapshot(
         token_saver: prefs.token_saver,
         live_active: rt.live_active,
         live_speak: prefs.live_speak,
+        live_webrtc: prefs.live_webrtc,
         live_provider: rt.live_provider.clone(),
+        webrtc_bridge_port: rt.webrtc_bridge_port,
+        webrtc_bridge_token: rt.webrtc_bridge_token.clone(),
+        webrtc_rtt_ms: rt.webrtc_rtt_ms,
         live_user_text: rt.live_user_text.clone(),
         live_agent_text: rt.live_agent_text.clone(),
         live_user_speaking: rt.live_user_speaking,
@@ -3283,6 +3392,7 @@ fn persist_worker_prefs(path: Option<&std::path::Path>, prefs: &WorkerPrefs) {
                 wake_word_only: Some(prefs.wake_word_only),
                 token_saver: Some(prefs.token_saver),
                 live_speak: Some(prefs.live_speak),
+                live_webrtc: Some(prefs.live_webrtc),
                 mode: Some(prefs.mode.as_str().to_string()),
                 confirmations: Some(prefs.confirmations),
                 memory_text: Some(prefs.memory_text.clone()),

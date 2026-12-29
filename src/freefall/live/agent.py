@@ -410,8 +410,9 @@ class LiveAgent:
         self.loops = [
             asyncio.create_task(self._events()),
             asyncio.create_task(self._frames()),
-            asyncio.create_task(self._audio()),
         ]
+        if not getattr(self.backend, "handles_audio_directly", False):
+            self.loops.append(asyncio.create_task(self._audio()))
 
     async def close(self) -> None:
         self.closed = True
@@ -732,11 +733,16 @@ class LiveAgent:
             if not task.done():
                 self._barged.add(cid)
                 task.cancel()
-        if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S:
+        if s.clock.now() < self.playing_until + PLAYBACK_SLACK_S or (
+            bool(self.agent_text.strip()) and getattr(self.backend, "handles_audio_directly", False)
+        ):
             self.playing_until = NOT_PLAYING
             self.agent_text = ""
             self.metrics.interrupts += 1
             self.trace.append({"t": round(s.clock.now(), 3), "barge_in": True})
+            notify = getattr(self.backend, "notify_barge_in", None)
+            if callable(notify):
+                await notify()
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
 
     async def _spoken_stop(self) -> None:
@@ -748,6 +754,9 @@ class LiveAgent:
         self.playing_until = NOT_PLAYING
         self.agent_text = ""
         self.trace.append({"t": round(s.clock.now(), 3), "spoken_stop": True})
+        notify = getattr(self.backend, "notify_barge_in", None)
+        if callable(notify):
+            await notify()
         await s.emit("live.activity", who="agent", active=False, interrupted=True)
         await s.stop()
 

@@ -205,6 +205,12 @@ pub fn ui_serve_command(
     cmd
 }
 
+/// Attach the owner-authenticated loopback WebRTC signaling/events bridge env vars to a brain command.
+pub fn attach_webrtc_bridge(cmd: &mut Command, port: u16, token: &str) {
+    cmd.env("COSMIC_WEBRTC_PORT", port.to_string())
+        .env("COSMIC_WEBRTC_TOKEN", token);
+}
+
 /// Pick any free loopback port for UI-owned brain processes.
 pub fn free_loopback_port() -> Result<SocketAddr, String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind loopback: {e}"))?;
