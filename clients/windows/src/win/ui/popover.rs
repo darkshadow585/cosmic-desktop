@@ -9,12 +9,13 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_COLOR, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW, CreateCoreWebView2EnvironmentWithOptions,
-    ICoreWebView2, ICoreWebView2_3, ICoreWebView2Controller, ICoreWebView2Controller2,
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_3,
+    ICoreWebView2Controller, ICoreWebView2Controller2,
 };
 use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    WebMessageReceivedEventHandler, take_pwstr,
+    PermissionRequestedEventHandler, WebMessageReceivedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -650,6 +651,27 @@ fn init_webview2(
                         Ok(())
                     }));
                     let _ = wv.add_WebMessageReceived(&msg_handler, &mut token);
+                    // Auto-allow microphone requests from our own trusted cosmic.media origin
+                    // so fresh Windows installs don't silently fail SpeechRecognition during onboarding.
+                    let mut perm_token = 0i64;
+                    let perm_handler = PermissionRequestedEventHandler::create(Box::new(move |_wv, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let mut kind = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PERMISSION_KIND(0);
+                        if args.PermissionKind(&mut kind).is_ok() && kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+                            let mut uri_pw = PWSTR::null();
+                            let uri_ok = if args.Uri(&mut uri_pw).is_ok() {
+                                let u = take_pwstr(uri_pw);
+                                u.starts_with("https://cosmic.media") || u.starts_with("about:") || u.is_empty()
+                            } else {
+                                false
+                            };
+                            if uri_ok {
+                                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                            }
+                        }
+                        Ok(())
+                    }));
+                    let _ = wv.add_PermissionRequested(&perm_handler, &mut perm_token);
                     let mut navigated_virtual = false;
                     if let Some(media_dir) = launch_media_dir()
                         && let Ok(wv3) = wv.cast::<ICoreWebView2_3>()

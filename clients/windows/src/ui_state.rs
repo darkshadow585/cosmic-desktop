@@ -2487,7 +2487,7 @@ impl LiveAudioGate {
             };
         }
 
-        let thresh = (self.noise_floor * 2.2).clamp(0.016, 0.065);
+        let thresh = (self.noise_floor * 1.8).clamp(0.010, 0.045);
         let voiced = rms >= thresh;
         if !self.in_speech {
             if !voiced {

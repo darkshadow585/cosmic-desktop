@@ -4205,10 +4205,26 @@
     const statusTxt = isLive ? (s.live_agent_speaking ? "Speaking" : "Listening") : s.listening ? "Listening" : isBusy ? "Working" : s.connected ? "Ready" : "Starting...";
     $("pillDot").className = statusCls; $("topStatusDot").className = statusCls;
     $("homeVoiceDot").className = statusCls;
-    $("homeVoiceStatus").textContent = isLive ? (s.live_agent_speaking ? "Speaking" : "Listening...") : s.listening ? "Listening..." : isBusy ? "Working" : "Voice Ready";
+    $("homeVoiceStatus").textContent = hasErr ? "Mic / Live Error" : isLive ? (s.live_agent_speaking ? "Speaking" : "Listening...") : s.listening ? "Listening..." : isBusy ? "Working" : "Voice Ready";
     $("homeOrbWrap").classList.toggle("live", hasVoiceCard);
-    $("homeOrbStatus").textContent = s.live_agent_speaking ? "Speaking..." : "Listening...";
+    $("homeOrbStatus").textContent = hasErr ? s.error_note.slice(0, 44) : s.live_agent_speaking ? "Speaking..." : "Listening...";
     $("homeVoiceBtn").classList.toggle("active", hasVoiceCard);
+    let homeErr = $("homeInlineErr");
+    if (!homeErr && $("homeVoiceStatus")) {
+      const wrap = document.querySelector(".home-stage");
+      if (wrap) {
+        homeErr = document.createElement("div");
+        homeErr.id = "homeInlineErr";
+        homeErr.style.cssText = "margin-top:10px;max-width:520px;padding:7px 13px;border-radius:10px;font-size:12px;text-align:center;color:#fca5a5;background:rgba(127,29,29,0.28);border:1px solid rgba(248,113,113,0.40);cursor:pointer;display:none;";
+        homeErr.title = "Click to open Tasks & details";
+        homeErr.onclick = () => setView("studio");
+        wrap.appendChild(homeErr);
+      }
+    }
+    if (homeErr) {
+      homeErr.style.display = hasErr ? "block" : "none";
+      if (hasErr) homeErr.textContent = s.error_note;
+    }
     const uName = (s.user_name || "").trim();
     const uRole = (s.user_role || "").trim() || "Everyday";
     $("homeGreetingTitle").textContent = uName ? `${greetingWord()}, ${uName}` : greetingWord();

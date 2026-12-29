@@ -58,8 +58,21 @@ def make_backend(spec: str | None, config, **kw) -> LiveBackend:
 # brain tries the next one from the same company and protocol family. Never
 # another company: the app named this one to the user before Live started.
 FALLBACKS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("gemini", "gemini-live-1"): ("gemini-live:gemini-4-live",),
-    ("interactions", "gemini-live-duplex-1"): ("gemini-live:gemini-live-1", "gemini-live:gemini-4-live"),
+    ("gemini", "gemini-live-1"): (
+        "gemini-live:gemini-4-live",
+        "gemini-live:gemini-3.8-live",
+        "gemini-live:gemini-2.5-flash-native-audio-latest",
+    ),
+    ("gemini", "gemini-4-live"): (
+        "gemini-live:gemini-3.8-live",
+        "gemini-live:gemini-2.5-flash-native-audio-latest",
+    ),
+    ("interactions", "gemini-live-duplex-1"): (
+        "gemini-live:gemini-live-1",
+        "gemini-live:gemini-4-live",
+        "gemini-live:gemini-3.8-live",
+        "gemini-live:gemini-2.5-flash-native-audio-latest",
+    ),
 }
 
 

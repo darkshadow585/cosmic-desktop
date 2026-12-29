@@ -152,7 +152,13 @@ fn run_capture_thread(
         )
     };
     if rc != 0 {
-        let _ = ready_tx.send(Err(format!("microphone unavailable (waveInOpen error {rc})")));
+        let hint = match rc {
+            2 => "No microphone device found on this PC.",
+            4 => "Microphone is busy in another app.",
+            32 => "Microphone format (24 kHz) not supported by driver.",
+            _ => "Check Windows Settings -> Privacy & security -> Microphone -> allow desktop apps.",
+        };
+        let _ = ready_tx.send(Err(format!("Microphone unavailable (error {rc}): {hint}")));
         return;
     }
 
