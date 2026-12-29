@@ -2,6 +2,7 @@
 //! Drop Buddy overlay, Edge WebView2 Tray Popover, Push-to-Talk (`Ctrl+Space`),
 //! 24 kHz microphone capture, and the owned Freefall brain worker.
 
+pub mod aec;
 pub mod audio;
 pub mod overlay;
 pub mod popover;
@@ -29,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use self::aec::{LoopbackCapture, NlmsAec};
 use self::audio::{AudioChunk, EchoGuard, MicRecorder, SpeakerCmd, SpeakerPlayer};
 use self::overlay::OverlayWindow;
 use self::popover::{PopoverWindow, copy_to_clipboard};
@@ -812,6 +814,8 @@ fn worker_main(
 
     let (audio_tx, audio_rx) = channel::<AudioChunk>();
     let mut mic: Option<MicRecorder> = None;
+    let loopback = LoopbackCapture::start().ok();
+    let mut aec = NlmsAec::new();
     let mut speaker: Option<SpeakerPlayer> = None;
     let mut echo_guard: Option<EchoGuard> = None;
     let speaker_tx_slot: Arc<Mutex<Option<Sender<SpeakerCmd>>>> = Arc::new(Mutex::new(None));
@@ -2331,7 +2335,13 @@ fn worker_main(
         }
 
         // 4. Stream captured audio chunks while talking (Live Duplex, PTT, or continuous VAD).
-        while let Ok(chunk) = audio_rx.try_recv() {
+        while let Ok(mut chunk) = audio_rx.try_recv() {
+            if let Some(lb) = loopback.as_ref()
+                && lb.reference().is_active()
+            {
+                let ref_slice = lb.reference().drain_aligned(chunk.samples.len());
+                chunk.rms_level = aec.process(&mut chunk.samples, &ref_slice);
+            }
             rt.mic_level = chunk.rms_level;
             let _ = ui_tx.send(WorkerToUi::MicLevel(chunk.rms_level));
             if rt.live_active {
@@ -2514,7 +2524,13 @@ fn worker_main(
                 }
                 if last_frame.elapsed() >= Duration::from_millis(200) {
                     // Prioritize queued mic PCM ahead of D3D11/WIC frame capture.
-                    while let Ok(chunk) = audio_rx.try_recv() {
+                    while let Ok(mut chunk) = audio_rx.try_recv() {
+                        if let Some(lb) = loopback.as_ref()
+                            && lb.reference().is_active()
+                        {
+                            let ref_slice = lb.reference().drain_aligned(chunk.samples.len());
+                            chunk.rms_level = aec.process(&mut chunk.samples, &ref_slice);
+                        }
                         rt.mic_level = chunk.rms_level;
                         let _ = ui_tx.send(WorkerToUi::MicLevel(chunk.rms_level));
                         if rt.live_active {
