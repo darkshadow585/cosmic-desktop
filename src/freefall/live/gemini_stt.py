@@ -25,9 +25,38 @@ from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
 
 DEFAULT_STT_MODEL = "gemini-3.5-transcribe-live"
-DEFAULT_TEXT_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_TEXT_MODEL = "gemini-3.5-flash-lite"
 MAX_HISTORY_MESSAGES = 12
 WAKE_FOLLOWUP_S = 6.0
+
+_ACTION_INTENT_RE = re.compile(
+    r"\b(?:open|launch|click|tap|press|double|play|pause|resume|search|find|type|write|scroll|close|switch|"
+    r"create|make|rename|save|delete|download|mute|unmute|volume|go\s+to|kh?olo|bajao|chalao|likho|band\s+karo|"
+    r"search\s+karo|click\s+karo|play\s+karo|open\s+karo)\b|"
+    r"(?:खोल|बजा|चला|सर्च|खोज|क्लिक|लिख|बंद|सेव|डाउनलोड|प्ले)",
+    re.I,
+)
+_PURE_QUESTION_RE = re.compile(
+    r"^(?:what|why|how|who|when|where|explain|define|tell\s+me\s+about|kya\s+hai|kaise|kyon|kaun|batao\s+kya)\b",
+    re.I,
+)
+_FAKE_PROGRESS_RE = re.compile(
+    r"\b(?:clicking|opening|playing|searching|starting\s+the\s+process|i(?:'m|\s+am)\s+(?:clicking|opening|playing|searching|starting)|"
+    r"i\s+(?:clicked|opened|played|started))\b|"
+    r"(?:क्लिक\s+कर\s+रहा|खोल\s+रहा|चला\s+रहा|बजा\s+रहा|सर्च\s+कर\s+रहा|प्रोसेस\s+स्टार्ट|स्टार्ट\s+हो\s+रहा|क्लिक\s+कर\s+दिया|खोल\s+दिया)",
+    re.I,
+)
+
+
+def looks_like_action_request(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or _PURE_QUESTION_RE.match(s):
+        return False
+    return bool(_ACTION_INTENT_RE.search(s))
+
+
+def looks_like_fake_progress(text: str) -> bool:
+    return bool(_FAKE_PROGRESS_RE.search(text or ""))
 
 _WAKE_ALIASES: dict[str, tuple[str, ...]] = {
     "cosmic": (
@@ -150,6 +179,8 @@ class GeminiTranscribeTextBackend:
         self._closed = False
         self.frames_sent = 0
         self._pending_tool_names: dict[str, str] = {}
+        self._last_user_utterance: str = ""
+        self._tool_ran_this_turn: bool = False
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
         self._system = system
@@ -201,27 +232,32 @@ class GeminiTranscribeTextBackend:
         self._start_turn(text)
 
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
-        self._append_history(
+        self._tool_ran_this_turn = True
+        parts: list[dict[str, Any]] = [
             {
-                "role": "user",
-                "parts": [
-                    {
-                        "functionResponse": {
-                            "name": name or self._pending_tool_names.get(call_id, "tool"),
-                            "response": result if isinstance(result, dict) else {"result": result},
-                        }
-                    }
-                ],
+                "functionResponse": {
+                    "name": name or self._pending_tool_names.get(call_id, "tool"),
+                    "response": result if isinstance(result, dict) else {"result": result},
+                }
             }
-        )
+        ]
+        # Attach the fresh post-action SoM frame (and strip any stale Turn-1 frame) so
+        # multi-step UI tasks (e.g. open YouTube -> click video #N) immediately see the new screen.
+        if self._latest_frame is not None and self._frame_dirty:
+            self._strip_old_images()
+            b64 = base64.b64encode(self._latest_frame.jpeg).decode("ascii")
+            parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
+            self._frame_dirty = False
+        self._append_history({"role": "user", "parts": parts})
         self._pending_tool_names.pop(call_id, None)
-        self._cancel_generation()
-        self._gen_task = asyncio.create_task(self._generate_sse(), name="gemini-stt-tool-reply")
+        self._cancel_generation(emit_interrupt=False)
+        self._gen_task = asyncio.create_task(self._generate_sse(force_tool=False), name="gemini-stt-tool-reply")
 
-    def _cancel_generation(self) -> None:
+    def _cancel_generation(self, *, emit_interrupt: bool = True) -> None:
         if self._gen_task is not None and not self._gen_task.done():
             self._gen_task.cancel()
-            self._events.put_nowait(LiveEvent("interrupted"))
+            if emit_interrupt:
+                self._events.put_nowait(LiveEvent("interrupted"))
 
     def _append_history(self, item: dict[str, Any]) -> None:
         self._history.append(item)
@@ -253,9 +289,11 @@ class GeminiTranscribeTextBackend:
             parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
             self._frame_dirty = False
         parts.append({"text": user_text})
+        self._last_user_utterance = user_text
+        self._tool_ran_this_turn = False
         self._append_history({"role": "user", "parts": parts})
         self._last_send_at = time.monotonic()
-        self._gen_task = asyncio.create_task(self._generate_sse(), name="gemini-stt-reply")
+        self._gen_task = asyncio.create_task(self._generate_sse(force_tool=False), name="gemini-stt-reply")
 
     async def _flush_utterance(self) -> None:
         raw_text = " ".join(self._final_buf).strip() or self._pending_interim.strip()
@@ -347,22 +385,41 @@ class GeminiTranscribeTextBackend:
                 out_txt = int(meta.get("responseTokenCount") or 0)
                 await self._events.put(LiveEvent("usage", usage=Usage(in_audio=in_aud, out_text=out_txt)))
 
-    async def _generate_sse(self) -> None:
+    async def _generate_sse(self, *, force_tool: bool = False, _retry_503: bool = False) -> None:
         url = f"{self.base_url}/models/{self.text_model}:streamGenerateContent?alt=sse"
+        has_img = any(
+            isinstance(p, dict) and "inlineData" in p
+            for item in self._history
+            for p in (item.get("parts") or [])
+        )
+        gen_cfg: dict[str, Any] = {
+            "maxOutputTokens": self._max_output_tokens,
+            "temperature": 0.1,
+            "thinkingConfig": {"thinkingLevel": "minimal"},
+        }
+        if has_img:
+            gen_cfg["mediaResolution"] = "MEDIA_RESOLUTION_LOW"
         body: dict[str, Any] = {
             "contents": list(self._history),
-            "generationConfig": {
-                "maxOutputTokens": self._max_output_tokens,
-                "thinkingConfig": {"thinkingLevel": "minimal"},
-            },
+            "generationConfig": gen_cfg,
         }
         if self._system:
             body["systemInstruction"] = {"parts": [{"text": self._system}]}
         tools = _gemini_tools(self._tools)
         if tools:
             body["tools"] = tools
+            if force_tool:
+                allowed = [t.name for t in self._tools if t.name in ("act", "task", "find")]
+                if allowed:
+                    body["toolConfig"] = {
+                        "functionCallingConfig": {
+                            "mode": "ANY",
+                            "allowedFunctionNames": allowed,
+                        }
+                    }
 
         model_parts: list[dict[str, Any]] = []
+        buffered_texts: list[str] = []
         pending_tools: list[LiveEvent] = []
         last_usage: Usage | None = None
         try:
@@ -370,6 +427,10 @@ class GeminiTranscribeTextBackend:
             async with cli.stream("POST", url, headers={"x-goog-api-key": self._key}, json=body) as resp:
                 if resp.status_code >= 400:
                     err = _safe_error_text(await resp.aread(), 200)
+                    if resp.status_code in (502, 503, 504) and not _retry_503:
+                        await asyncio.sleep(0.35)
+                        await self._generate_sse(force_tool=force_tool, _retry_503=True)
+                        return
                     await self._events.put(LiveEvent("error", text=f"text LLM HTTP {resp.status_code}: {err}"))
                     await self._events.put(LiveEvent("turn_complete"))
                     return
@@ -395,7 +456,7 @@ class GeminiTranscribeTextBackend:
                                 if part.get("text"):
                                     txt = str(part["text"])
                                     model_parts.append(dict(part))
-                                    await self._events.put(LiveEvent("transcript_out", text=txt))
+                                    buffered_texts.append(txt)
                                 fc = part.get("functionCall")
                                 if isinstance(fc, dict) and fc.get("name"):
                                     call_id = str(fc.get("id") or f"call_{uuid.uuid4().hex[:10]}")
@@ -409,13 +470,32 @@ class GeminiTranscribeTextBackend:
                                     )
             if last_usage is not None:
                 await self._events.put(LiveEvent("usage", usage=last_usage))
+            joined_text = "".join(buffered_texts).strip()
+            # ZERO-HALLUCINATION GUARD: if the model emitted fake progress text ("clicking...",
+            # "प्रोसेस स्टार्ट हो रहा है") or failed to emit any tool call on a clear action request
+            # before any tool has executed this turn, discard the fake text and force a real tool call!
+            if (
+                not pending_tools
+                and not force_tool
+                and tools
+                and (
+                    looks_like_fake_progress(joined_text)
+                    or (not self._tool_ran_this_turn and looks_like_action_request(self._last_user_utterance))
+                )
+            ):
+                await self._generate_sse(force_tool=True)
+                return
             # Append model turn BEFORE emitting tool calls so send_tool_result never races ahead of it.
             if model_parts:
                 self._append_history({"role": "model", "parts": model_parts})
-            for ev in pending_tools:
-                await self._events.put(ev)
-            if not pending_tools:
-                await self._events.put(LiveEvent("turn_complete"))
+            if pending_tools:
+                # Suppress pre-tool filler narration; emit real tool calls immediately!
+                for ev in pending_tools:
+                    await self._events.put(ev)
+                return
+            if joined_text:
+                await self._events.put(LiveEvent("transcript_out", text=joined_text))
+            await self._events.put(LiveEvent("turn_complete"))
         except asyncio.CancelledError:
             return
         except Exception as exc:

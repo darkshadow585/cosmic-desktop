@@ -665,3 +665,103 @@ def test_live_youtube_prewarm_never_opens_triple_tabs_or_garbage_opening_search(
         assert "already open in front" in res2["done"][0]
 
     asyncio.run(run())
+
+
+def test_gemini_stt_zero_hallucination_guard_forces_tool_call():
+    """Verify GeminiTranscribeTextBackend suppresses fake 'क्लिक कर रहा हूँ' text and retries with mode=ANY."""
+    import json
+    from unittest.mock import patch
+
+    from freefall.live.gemini_stt import (
+        DEFAULT_STT_MODEL,
+        DEFAULT_TEXT_MODEL,
+        GeminiTranscribeTextBackend,
+        looks_like_action_request,
+        looks_like_fake_progress,
+    )
+    from freefall.types import ToolSpec
+
+    assert DEFAULT_STT_MODEL == "gemini-3.5-transcribe-live"
+    assert DEFAULT_TEXT_MODEL == "gemini-3.5-flash-lite"
+    assert looks_like_action_request("YouTube par Jubin Nautiyal ka song play karo") is True
+    assert looks_like_action_request("What is photosynthesis?") is False
+    assert looks_like_fake_progress("हाँ, प्रोसेस स्टार्ट हो रहा है, क्लिक कर रहा हूँ।") is True
+
+    calls: list[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def __init__(self, lines):
+            self._lines = lines
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def aiter_lines(self):
+            for ln in self._lines:
+                yield ln
+
+    class _FakeCli:
+        def stream(self, method, url, headers=None, json=None):
+            calls.append(json)
+            if len(calls) == 1:
+                # Pass 1: model tries to hallucinate fake progress text with 0 tool calls!
+                ev = {"candidates": [{"content": {"parts": [{"text": "हाँ, प्रोसेस स्टार्ट हो रहा है, क्लिक कर रहा हूँ।"}]}}]}
+                return _FakeResp([f"data: {__import__('json').dumps(ev)}"])
+            # Pass 2 (forced mode=ANY): model emits real act functionCall!
+            ev2 = {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"functionCall": {"name": "act", "args": {"lines": ['click @#5']}}, "thoughtSignature": "sig123"}
+                            ]
+                        }
+                    }
+                ]
+            }
+            return _FakeResp([f"data: {__import__('json').dumps(ev2)}"])
+
+    async def run():
+        b = GeminiTranscribeTextBackend(api_key="test-key")
+        b._system = "compact"
+        b._tools = [ToolSpec("act", "run", {"type": "object"})]
+        b._last_user_utterance = "पहला गाना बजाओ"
+        b._history = [{"role": "user", "parts": [{"text": "पहला गाना बजाओ"}]}]
+        with patch("freefall.live.gemini_stt.pooled_http_client", return_value=_FakeCli()):
+            await b._generate_sse(force_tool=False)
+        evs = []
+        while not b._events.empty():
+            evs.append(b._events.get_nowait())
+        assert len(calls) == 2
+        assert calls[1]["toolConfig"]["functionCallingConfig"]["mode"] == "ANY"
+        # Fake "क्लिक कर रहा हूँ" text was NEVER emitted to user — ONLY real tool_call!
+        assert not any(e.kind == "transcript_out" for e in evs)
+        tc = next(e for e in evs if e.kind == "tool_call" and e.name == "act")
+
+        # Post-act sync frame pushed before send_tool_result() must attach to Turn 2
+        # so multi-step UI tasks immediately see the updated screen!
+        f1 = Frame(jpeg=b"OLDJPG", width=640, height=360, t=0.5, seq=1)
+        f2 = Frame(jpeg=b"NEWJPG", width=640, height=360, t=1.0, seq=2)
+        b._history[0]["parts"].insert(0, {"inlineData": {"mimeType": "image/jpeg", "data": "T0xESlBH"}})
+        await b.send_frame(f2)
+        with patch("freefall.live.gemini_stt.pooled_http_client", return_value=_FakeCli()):
+            await b.send_tool_result(tc.call_id, "act", {"ok": True, "summary": "opened"})
+            if b._gen_task is not None:
+                await b._gen_task
+        # History must contain ONLY the fresh post-act frame (stale Turn-1 image stripped).
+        img_parts = [
+            p["inlineData"]["data"]
+            for item in b._history
+            for p in (item.get("parts") or [])
+            if isinstance(p, dict) and "inlineData" in p
+        ]
+        assert len(img_parts) == 1
+        assert img_parts[0] != "T0xESlBH"
+        assert calls[-1]["generationConfig"].get("mediaResolution") == "MEDIA_RESOLUTION_LOW"
+
+    asyncio.run(run())

@@ -1679,7 +1679,7 @@
               <button class="seg-btn" data-mode="background" type="button">Silent</button>
             </div>
             <div id="appRow" style="display:none"><select id="appSelect" class="select-in"></select></div>
-            <label class="toggle-row"><span>Spoken voice replies</span><input id="liveSpeakToggle" type="checkbox" checked /></label>
+            <label class="toggle-row"><span>Spoken voice replies</span><input id="liveSpeakToggle" type="checkbox" /></label>
             <label class="toggle-row"><span>Direct WebRTC audio <span id="webrtcBadge" class="status-badge" style="margin-left:6px;font-size:10px">Idle</span></span><input id="liveWebrtcToggle" type="checkbox" checked /></label>
           </div>
 
@@ -3258,7 +3258,7 @@
     obVoiceEnabled = true;
     obSilentRetries = 0;
     if (snap?.live_active) {
-      post({ type: "set_live_mode", on: false, speak: snap?.live_speak !== false });
+      post({ type: "set_live_mode", on: false, speak: snap?.live_speak === true });
     }
     const [line, key] = obStepPromptInfo(obStep);
     obSpeakQuestion(line, key);
@@ -3763,7 +3763,7 @@
     if (n === -1) {
       obVoiceEnabled = false;
       obStopFallbackVoice();
-      if (snap?.live_active) post({ type: "set_live_mode", on: false, speak: snap?.live_speak !== false });
+      if (snap?.live_active) post({ type: "set_live_mode", on: false, speak: snap?.live_speak === true });
       setObTypeOpen(false);
       syncObConnectUi();
     } else if (n > 0) {
@@ -4276,7 +4276,7 @@
     $("theaterVoiceToggleBtn").classList.toggle("active", hasVoiceCard);
     $("theaterTargetBar").textContent = "Cosmic Task Workspace";
     $("theaterMirrorDot").parentElement.style.display = "none";
-    $("theaterLiveLabel").textContent = isLive ? "Live Voice" : "Ready";
+    $("theaterLiveLabel").textContent = isLive ? (s.live_speak === false ? "Live STT" : "Live Voice") : "Ready";
     $("theaterLiveDot").className = hasVoiceCard ? "status-dot live" : isBusy ? "status-dot busy" : "status-dot";
     $("theaterPauseBtn").textContent = isBusy ? "Pause" : isLive ? "Mute" : "Voice";
 
@@ -4284,7 +4284,7 @@
     $("theaterSubtitle").textContent = isBusy
       ? `Running: ${s.active_task.title}`
       : isLive
-        ? "Live Voice active · Listening"
+        ? (s.live_speak === false ? "Live STT active · Text replies" : "Live Voice active · Listening")
         : `Ready${uName ? ` · ${uName}` : ""}`;
     $("elapsedText").style.display = isBusy ? "inline-flex" : "none";
     $("theaterSafetyBtn").textContent = s.confirmations ? "On" : "Off";
@@ -4360,7 +4360,8 @@
     if (hasErr) $("errorText").textContent = s.error_note;
     $("voiceCard").style.display = hasVoiceCard ? "block" : "none";
     if (hasVoiceCard) {
-      $("voiceStateLabel").textContent = s.live_agent_speaking ? "Live Voice · Speaking" : s.live_user_speaking ? "Live Voice · Hearing you" : "Live Voice · Listening";
+      const livePrefix = s.live_speak === false ? "Live STT" : "Live Voice";
+      $("voiceStateLabel").textContent = s.live_agent_speaking ? `${livePrefix} · Speaking` : s.live_user_speaking ? `${livePrefix} · Hearing you` : `${livePrefix} · Listening`;
       $("voiceUserText").textContent = (s.live_user_text || "").trim() || "Speak naturally — I'm listening.";
       const aText = (s.live_agent_text || (isLive ? s.answer_text : "") || "").trim();
       $("voiceAgentRow").style.display = aText ? "block" : "none";
@@ -4517,14 +4518,18 @@
         const o = document.createElement("option"); o.value = a; o.textContent = a || "Silent Web Browser"; o.selected = a === (s.private_app || ""); sel.appendChild(o);
       }
     }
-    $("liveSpeakToggle").checked = s.live_speak !== false;
+    $("liveSpeakToggle").checked = s.live_speak === true;
     if ($("liveWebrtcToggle")) $("liveWebrtcToggle").checked = s.live_webrtc !== false;
     CosmicWebRTC.syncBridge(s.webrtc_bridge_port, s.webrtc_bridge_token);
     const rtcBadge = $("webrtcBadge");
     if (rtcBadge) {
       const rtcOn = isLive && (s.live_provider || "").startsWith("gemini-webrtc:");
+      const sttOn = isLive && (s.live_provider || "").startsWith("gemini-stt:");
       if (rtcOn) {
         rtcBadge.textContent = s.webrtc_rtt_ms ? `UDP · ${s.webrtc_rtt_ms}ms` : "UDP Opus";
+        rtcBadge.classList.add("ok");
+      } else if (sttOn) {
+        rtcBadge.textContent = "STT · Text";
         rtcBadge.classList.add("ok");
       } else if (isLive) {
         rtcBadge.textContent = "WS · WASAPI";
@@ -4658,7 +4663,7 @@
   function toggleLiveVoice() {
     const next = !Boolean(snap?.live_active);
     if (next) { UISound.voiceOn(); shockwaves.push({ r: 52, a: 0.8 }); } else UISound.voiceOff();
-    post({ type: "set_live_mode", on: next, speak: snap?.live_speak !== false });
+    post({ type: "set_live_mode", on: next, speak: snap?.live_speak === true });
   }
 
   /* Window Drag */
@@ -4890,7 +4895,7 @@
       role: obRole,
       language: snap?.stt_language || "auto",
       mode: obMode,
-      live_speak: true,
+      live_speak: snap?.live_speak === true,
       launch_on_startup: Boolean(snap?.launch_on_startup),
       auto_update_check: snap?.update_status?.auto_check !== false,
       theme: obTheme,
@@ -4908,7 +4913,7 @@
     if (obConnectChoice) {
       post({ type: "add_profile_fact", text: `Connection: ${connMap[obConnectChoice] || obConnectChoice}` });
     }
-    if (startVoice && !snap?.live_active) post({ type: "set_live_mode", on: true, speak: true });
+    if (startVoice && !snap?.live_active) post({ type: "set_live_mode", on: true, speak: snap?.live_speak === true });
     CosmicGenesis.warpOut(() => {
       setupDismissed = true; forceOnboarding = false; setObStep(0); setView("home"); updateObVisibility();
       setTimeout(() => $("homePrompt").focus(), 90);
@@ -4995,7 +5000,7 @@
 
   if ($("obMicToggleBtn")) $("obMicToggleBtn").onclick = () => {
     UISound.tap();
-    if (snap?.live_active) post({ type: "set_live_mode", on: false, speak: snap?.live_speak !== false });
+    if (snap?.live_active) post({ type: "set_live_mode", on: false, speak: snap?.live_speak === true });
     obVoiceEnabled = !obVoiceEnabled;
     if (obVoiceEnabled) obStartVoiceEngine();
     else obStopFallbackVoice();

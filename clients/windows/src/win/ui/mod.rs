@@ -713,7 +713,7 @@ fn worker_main(
         continuous_listen: saved.continuous_listen.unwrap_or(false),
         wake_word_only: saved.wake_word_only.unwrap_or(true),
         token_saver: saved.token_saver.unwrap_or(true),
-        live_speak: saved.live_speak.unwrap_or(true),
+        live_speak: saved.live_speak.unwrap_or(false),
         live_webrtc: saved.live_webrtc.unwrap_or(true),
         memory_text: saved
             .memory_text
@@ -1122,6 +1122,8 @@ fn worker_main(
                                     Some(format!("colab-omni:{}", prefs.colab_model))
                                 } else if want_webrtc {
                                     Some("gemini-webrtc:gemini-live-duplex-1".to_string())
+                                } else if !prefs.live_speak && prefs.has_gemini {
+                                    Some("gemini-stt:gemini-3.5-transcribe-live".to_string())
                                 } else {
                                     None
                                 };
