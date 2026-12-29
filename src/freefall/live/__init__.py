@@ -32,6 +32,8 @@ DEFAULT_LIVE = "gemini-live:gemini-live-1"
 LIVE_VENDORS = {
     "gemini-live": "gemini",
     "gemini": "gemini",
+    "gemini-stt": "gemini_stt",
+    "gemini-transcribe": "gemini_stt",
     "gemini-duplex": "interactions",
     "openai-realtime": "openai",
     "realtime": "openai",

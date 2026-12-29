@@ -512,7 +512,8 @@ _TRAILING_PLAYBACK = re.compile(
 )
 _STRIP_NOISE = re.compile(
     r"(?:^|\s+)(?:"
-    r"please|hey|freefall|skydive|panda|open|launch|visit|go\s+to|navigate\s+to|navigate|browse|watch|kholo?|khol\s+do|"
+    r"please|hey|freefall|skydive|panda|cosmic|open|launch|visit|go\s+to|navigate\s+to|navigate|browse|watch|kholo?|khol\s+do|"
+    r"click|clicked|tap|press|scroll|"
     r"uh+|um+|umm+|hmm+|like|you\s+can|can\s+you|could\s+you|for\s+me|any|some|one|it|that|this|you|me|"
     r"google\s+chrome|chrome|personal|normal|regular|main|mere|apne|"
     r"youtube|yt|google|"
@@ -568,6 +569,44 @@ _GENERIC_QUERIES = frozenset(
         "second",
         "pehla",
         "dusra",
+        "click",
+        "clicked",
+        "tap",
+        "press",
+        "scroll",
+        "type",
+        "write",
+        "open",
+        "close",
+        "back",
+        "next",
+        "cosmic",
+        "button",
+        "link",
+        "tab",
+        "page",
+        "screen",
+        "here",
+        "there",
+        "now",
+        "wait",
+        "stop",
+        "pause",
+        "resume",
+        "hi",
+        "hello",
+        "hey",
+        "ok",
+        "okay",
+        "yes",
+        "no",
+        "thanks",
+        "thank",
+        "sorry",
+        "just",
+        "this",
+        "that",
+        "it",
     }
 )
 _KNOWN_SITE_DOMAINS: dict[str, str] = {

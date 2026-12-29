@@ -98,22 +98,12 @@ class LiveBackend(Protocol):
 
 
 def resample_pcm16(pcm: bytes, src: int, dst: int) -> bytes:
-    """Linear resample of mono PCM16LE. Cheap and good enough for speech."""
+    """Linear resample of mono PCM16LE. Reuses the fast integer/3:2 path."""
     if src == dst or not pcm:
         return pcm
-    import array
+    aligned = pcm[: len(pcm) // 2 * 2]
+    if not aligned:
+        return b""
+    from ..audio.sources import resample
 
-    a = array.array("h")
-    a.frombytes(pcm[: len(pcm) // 2 * 2])
-    n = len(a)
-    m = max(1, int(n * dst / src))
-    out = array.array("h", bytes(2 * m))
-    ratio = src / dst
-    for i in range(m):
-        x = i * ratio
-        j = int(x)
-        f = x - j
-        s0 = a[j] if j < n else a[-1]
-        s1 = a[j + 1] if j + 1 < n else s0
-        out[i] = int(s0 + (s1 - s0) * f)
-    return out.tobytes()
+    return resample(aligned, src, dst)

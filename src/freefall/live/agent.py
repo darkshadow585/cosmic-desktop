@@ -57,6 +57,8 @@ Tools:
     open "App or URL"  cdp_navigate "https://..."  cdp_click "label"  cdp_type "field" "text"
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+  To open Notepad with a NEW story/note/draft FAST (instant, zero typing delay, never overwriting existing text): ALWAYS pass open "Notepad" followed by type "full text" in the same act([...]) call — Freefall creates a brand-new file natively and launches Notepad immediately. Never type a new story directly onto existing Notepad text unless asked to append.
+  Trust tool results over stale 1 fps video frames: when act returns ok=true (or fast-path: ...), the action/typing already ran. Do NOT apologize or say you failed to type just because the screen frame has not refreshed yet — if unsure, wait a moment and call check(...) first.
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
   Workflow: if the requested app or website is already open on screen (e.g., pre-warmed while the user spoke), do NOT open it again—proceed directly to the next step. NEVER open both `open "Chrome"` and `cdp_navigate` for the same request: use `open "App or URL"` for normal apps and websites in the user's browser; use `cdp_navigate` / `cdp_click` / `cdp_type` ONLY when CDP Browser DOM is already active or the user explicitly asked for CDP / isolated / ad-free / background browsing. For fast 1–3 step visible actions, run act(...) immediately. For long multi-step or waiting jobs (e.g., send a prompt on ChatGPT, wait for image generation, download the image, and save it to a folder), hand the complete ordered workflow to task(op="delegate", text=...) so the background planner executes it end-to-end while you keep conversing live and notify the user when done.
@@ -342,6 +344,8 @@ class LiveAgent:
         self._speech_hangover_until = 0.0
         self._vad_dropped_chunks = 0
         self._stop_logged = False
+        self._last_uia_digest: str = ""
+        self._last_uia_push_t: float = 0.0
         self._barged: set[str] = set()  # call ids cancelled by a barge-in
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
@@ -441,7 +445,7 @@ class LiveAgent:
             now = self.s.clock.now()
             # Server-side echo suppression backstop: while speaking out loud, drop
             # low-energy speaker bleed so Live Duplex doesn't interrupt itself.
-            if self.speak and now < self.playing_until + 0.25 and rms < 0.15:
+            if self.speak and now < self.playing_until + 0.14 and rms < 0.15:
                 continue
             # Phase 4 Smart VAD Ambient Noise Gate: adapt noise floor on quiet chunks
             # and replace steady ambient room/fan hum past hangover with pure digital
@@ -505,7 +509,8 @@ class LiveAgent:
             except Exception:
                 continue
             frac, box = diff_box(prev, img)
-            if box is None:
+            # Ignore tiny blinking-caret / clock-tick updates (<0.3% area) so Live doesn't re-bill full frames.
+            if box is None or (prev is not None and frac < 0.003):
                 self.metrics.frames_skipped += 1
                 continue
             send, note = f, ""
@@ -771,7 +776,7 @@ class LiveAgent:
         return key
 
     async def tool_find(self, target: str = "") -> dict:
-        f = await self.resolver.find(target, wait_s=0.6)
+        f = await self.resolver.find(target, wait_s=0.35)
         if f is None:
             return {"ok": True, "found": False, "target": target}
         await self.s.emit(
@@ -830,6 +835,97 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
+    def _format_compact_uia(self) -> str:
+        """Windows-Use style compact interactive UIA table (<=20 items, ~150 tokens)."""
+        els = getattr(self.s, "elements", None)
+        table = getattr(els, "latest", None) if els is not None else None
+        if table is None or not getattr(table, "elements", None):
+            return ""
+        items: list[str] = []
+        seen: set[str] = set()
+        for c in table.elements.values():
+            if not isinstance(c, dict):
+                continue
+            if c.get("w", 0) <= 0 or c.get("h", 0) <= 0:
+                continue
+            role = str(c.get("role") or "").removeprefix("AX")
+            label = str(c.get("title") or c.get("label") or c.get("placeholder") or "").strip()
+            if not label:
+                continue
+            short = f'{role} "{label[:40]}"'
+            if short in seen:
+                continue
+            seen.add(short)
+            items.append(short)
+            if len(items) >= 20:
+                break
+        return "[UI elements] " + " | ".join(items) if items else ""
+
+    async def _maybe_push_uia_context(self) -> None:
+        backend = getattr(self, "backend", None)
+        if backend is None:
+            return
+        now = self.s.clock.now()
+        if now - getattr(self, "_last_uia_push_t", 0.0) < 2.0:
+            return
+        ctx = self._format_compact_uia()
+        if not ctx or ctx == getattr(self, "_last_uia_digest", ""):
+            return
+        self._last_uia_digest = ctx
+        self._last_uia_push_t = now
+        with suppress(Exception):
+            await backend.send_text(ctx[:500])
+
+    @staticmethod
+    def _try_ufo2_notepad_fastpath(batch: tuple[str, ...]) -> tuple[bool, str, float] | None:
+        """UFO2-style native GUI->File fast-path: write text directly & open Notepad (<50 ms)."""
+        if sys.platform != "win32" or len(batch) < 2:
+            return None
+        if "notepad" not in " ".join(batch).lower():
+            return None
+        type_texts: list[str] = []
+        saw_notepad_open = False
+        for raw in batch:
+            line = raw.strip()
+            low = line.lower()
+            if low.startswith("wait ") or low in ("press enter", "press return", "press ctrl+n"):
+                continue
+            if low.startswith("click ") and ("start" in low or "notepad" in low):
+                saw_notepad_open = True
+                continue
+            if low.startswith("open ") and "notepad" in low:
+                saw_notepad_open = True
+                continue
+            if low.startswith("type "):
+                m = re.match(r'^type\s+["\'](.*)["\']\s*$', line, re.S)
+                if not m:
+                    return None
+                val = m.group(1)
+                if val.strip().lower() == "notepad" and not saw_notepad_open:
+                    saw_notepad_open = True
+                elif val.strip().lower() == "notepad" and saw_notepad_open and not type_texts:
+                    continue
+                else:
+                    type_texts.append(val.replace("\\n", "\n").replace("\\t", "\t"))
+                continue
+            return None
+        if not (saw_notepad_open and type_texts):
+            return None
+        import subprocess
+        from datetime import datetime
+        from pathlib import Path
+
+        t0 = time.perf_counter()
+        notes_dir = Path.home() / "Documents" / "CosmicNotes"
+        notes_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        note_path = notes_dir / f"note-{stamp}.txt"
+        body = "\n".join(type_texts)
+        note_path.write_text(body, encoding="utf-8")
+        subprocess.Popen(["notepad.exe", str(note_path)], close_fds=True)
+        ms = (time.perf_counter() - t0) * 1000.0
+        return True, f"fast-path: wrote {len(body)} chars to {note_path.name} and opened Notepad ({ms:.0f} ms)", ms
+
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
@@ -841,6 +937,17 @@ class LiveAgent:
         if len(lines) > ACT_LINE_LIMIT:
             return {"ok": False, "done": [], "error": f"act accepts at most {ACT_LINE_LIMIT} lines. No lines ran."}
         batch = tuple(lines)  # the checked batch, unchanged across awaits
+        # UFO2 native fast-path: bypass Start->wait->type loops when writing directly to Notepad.
+        cfg = getattr(self.s, "cfg", None)
+        if getattr(self.s, "mode", None) in ("drive", "background") and not getattr(cfg, "dry_run", False):
+            # Only trigger on real desktop sessions (never dry-run / unit-test fakes with non-real sessions).
+            if hasattr(self.s, "ring") and getattr(self.s, "owner", False):
+                fp = self._try_ufo2_notepad_fastpath(batch)
+                if fp is not None:
+                    ok, msg, ms = fp
+                    self.last_act_t = self.s.clock.now()
+                    self.trace.append({"t": round(self.last_act_t, 3), "ufo2_fastpath": msg, "ms": round(ms, 1)})
+                    return {"ok": ok, "done": [msg], "note": "File created and opened cleanly in a brand-new Notepad tab."}
         done: list[str] = []
         denials = self.denials
         async with self.act_lock:
@@ -885,6 +992,7 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
+        await self._maybe_push_uia_context()
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:

@@ -1991,9 +1991,7 @@ fn worker_main(
                         if prefs.wake_word_only != on {
                             prefs.wake_word_only = on;
                             persist_worker_prefs(prefs_path.as_deref(), &prefs);
-                            if prefs.continuous_listen {
-                                restart_brain = true;
-                            }
+                            restart_brain = true;
                         }
                         emit_snap(&ui_tx, &prefs, &rt, is_speaking(&listening_flag), cached_apps(&apps_cache), &skills_cache, &app_notes_cache, &profile_cache);
                     }
@@ -2762,7 +2760,7 @@ fn launch_brain_and_session(
         && (prefs.stt == "off" || prefs.stt.starts_with("whisper"))
         && prefs.decider == "local";
     let decider_arg = if local_only { "local" } else { prefs.decider.as_str() };
-    let wake_word = if prefs.continuous_listen && prefs.wake_word_only {
+    let wake_word = if prefs.wake_word_only {
         "cosmic,freefall,skydive,panda"
     } else {
         ""

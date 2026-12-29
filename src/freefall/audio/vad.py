@@ -49,6 +49,9 @@ class EnergyVAD:
     noise_steady_db: float = 6.0  # and within this range of levels the whole time
     max_utterance_s: float = 20.0
     noise_db: float = -60.0
+    smart_turn: object | None = None  # optional SmartTurnDetector for semantic end-of-turn
+    smart_turn_extend_ms: int = 400
+    _smart_turn_extended: bool = False
     _voiced_samples: int = 0
     _silent_samples: int = 0
     _steady_samples: int = 0  # how long the sound has been steady and quiet
@@ -104,8 +107,26 @@ class EnergyVAD:
             or escaped
             or len(self._buf) / 2 / self.rate >= self.max_utterance_s
         ):
+            maxed = len(self._buf) / 2 / self.rate >= self.max_utterance_s
+            if (
+                self.smart_turn is not None
+                and not escaped
+                and not maxed
+                and not self._smart_turn_extended
+                and self.rate == 16000
+            ):
+                pred = self.smart_turn.predict(bytes(self._buf))
+                if pred is not None and not pred.complete:
+                    # User likely paused mid-sentence: give one bounded extension before ending.
+                    self._smart_turn_extended = True
+                    self._silent_samples = max(
+                        0,
+                        self._silent_samples - (self.smart_turn_extend_ms * self.rate // 1000),
+                    )
+                    return out
             out.append(VADEvent("end", bytes(self._buf), self._t))
             self._active = False
+            self._smart_turn_extended = False
             self._voiced_samples = 0
             self._peak_db = -120.0
             self._buf = bytearray()

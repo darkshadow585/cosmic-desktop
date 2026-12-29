@@ -161,7 +161,7 @@ pub fn ui_serve_command(
     if token_saver {
         cmd.arg("--token-saver");
     }
-    cmd.args(["--skill-cache", "--cdp-bridge", "--prewarm", "--live-silence-ms", "550"]);
+    cmd.args(["--skill-cache", "--cdp-bridge", "--prewarm", "--live-silence-ms", "280"]);
     if let Some(runs_dir) = ui_runs_dir() {
         let _ = std::fs::create_dir_all(&runs_dir);
         cmd.arg("--runs-dir").arg(runs_dir);

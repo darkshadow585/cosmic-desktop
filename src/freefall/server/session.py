@@ -150,6 +150,20 @@ def insert_text(text):
 
 
 _DEVANAGARI_WAKE = {
+    "cosmic": (
+        "cosmos",
+        "cosmik",
+        "kosmic",
+        "cosmick",
+        "cosmiq",
+        "kasmic",
+        "कॉस्मिक",
+        "कौस्मिक",
+        "कॉसमिक",
+        "कास्मिक",
+        "कॉस्मेटिक",
+        "कॉसमक",
+    ),
     "freefall": ("फ्रीफॉल", "फ्री फॉल"),
     "skydive": ("स्काईडाइव", "स्काई डाइव"),
     "panda": ("पांडा", "पंडा"),
@@ -172,7 +186,10 @@ def _strip_wake_word(text: str, spec: str) -> str | None:
     phrases.sort(key=len, reverse=True)
     alt = "|".join(re.escape(p) for p in phrases)
     # Optional greeting prefix ("hey freefall", "ok skydive") before the wake word.
-    m = re.search(rf"(?i)(?:^|[\s,.;!?])(?:(?:hey|ok|okay|hi|hello|अरे|हे|ओके)\s+)?(?:{alt})(?=$|[\s,.;!?])", raw)
+    m = re.search(
+        rf"(?i)(?:^|[\s,.;!?])(?:(?:hey|hi|hello|ok|okay|yo|sun|suno|listen|अरे|हे|ओके|हाय|सुन|सुनो|ओ)\s+)?(?:{alt})(?=$|[\s,.;!?])",
+        raw,
+    )
     if not m:
         return None
     tail = raw[m.end() :].lstrip(" ,.;:!?\t")
@@ -2308,6 +2325,26 @@ class Session:
             log("Could not record instant command timings")
 
     # ------------------------------------------------------------- live mode
+    # Quota/404 Live models are skipped for 10 min so reconnects don't stall.
+    _DEAD_LIVE_MODELS: dict[str, float] = {}
+    _DEAD_LIVE_TTL_S: float = 600.0
+
+    @classmethod
+    def _mark_live_dead(cls, spec: str, reason: str) -> None:
+        low = reason.lower()
+        if any(tok in low for tok in ("quota", "1011", "429", "404", "not found", "no longer available")):
+            cls._DEAD_LIVE_MODELS[spec] = time.monotonic() + cls._DEAD_LIVE_TTL_S
+
+    @classmethod
+    def _live_is_dead(cls, spec: str) -> bool:
+        exp = cls._DEAD_LIVE_MODELS.get(spec)
+        if exp is None:
+            return False
+        if time.monotonic() >= exp:
+            cls._DEAD_LIVE_MODELS.pop(spec, None)
+            return False
+        return True
+
     def drive_consent(self, asked) -> bool:
         """A client's drive_consent is a request (public #958): the app that
         started the brain sets it, any other client gets Drive only when the
@@ -2353,6 +2390,7 @@ class Session:
         # out of quota or not served yet). A client other than the app gets a
         # fallback only when the brain's config allows it too.
         candidates = [spec]
+        # Keep native Gemini Live WS order (gemini-4-live has far more natural Hinglish voice than 3.1-preview).
         for alt in fallbacks(spec):
             if not self.owner or getattr(cfg, "local_only", False):
                 try:
@@ -2372,11 +2410,15 @@ class Session:
                     except ValueError:
                         continue
                 candidates.append(alt)
+        candidates = [c for c in candidates if not self._live_is_dead(c)] or candidates
         first_reason = ""
         for n, candidate in enumerate(candidates):
             backend = None
             try:
-                backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms)
+                extra_kw: dict[str, Any] = {"silence_ms": cfg.live_silence_ms}
+                if candidate.startswith(("gemini-stt:", "gemini-transcribe:")):
+                    extra_kw["wake_word"] = cfg.wake_word
+                backend = make_backend(candidate, cfg, **extra_kw)
                 grounder = None
                 if cfg.grounder:
                     try:
@@ -2408,13 +2450,15 @@ class Session:
                     grounder_breaker=self._grounder_breaker,
                 )
                 idle_gap = 6.0 if getattr(cfg, "token_saver", False) else 3.0
-                agent = LiveAgent(self, backend, resolver, decider, speak=speak, idle_gap_s=idle_gap)
+                effective_speak = False if getattr(backend, "text_only", False) else speak
+                agent = LiveAgent(self, backend, resolver, decider, speak=effective_speak, idle_gap_s=idle_gap)
                 await agent.start()
                 break
             except Exception as exc:
                 # Say why (no key, a dead proxy) instead of a bare "cannot start".
                 # redact() scrubs URL credentials and the proxy passwords in use.
                 reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
+                self._mark_live_dead(candidate, reason)
                 first_reason = first_reason or reason
                 print(f"Live startup failed ({redact(candidate)}): {reason}", file=sys.stderr, flush=True)
                 if backend is not None:

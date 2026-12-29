@@ -2206,24 +2206,25 @@ mod tests {
         let mut vad = ContinuousVad::default();
         // Ambient baseline.
         for _ in 0..6 {
-            let out = vad.feed(vec![10; 1200], 0.005);
+            let out = vad.feed(vec![10; 480], 0.005);
             assert!(!out.started && !out.ended && !out.discarded && out.forward.is_empty());
         }
-        // Speech onset (>= 4 voiced 50 ms chunks).
-        assert!(!vad.feed(vec![2000; 1200], 0.08).started);
-        assert!(!vad.feed(vec![2000; 1200], 0.09).started);
-        assert!(!vad.feed(vec![2000; 1200], 0.09).started);
-        let out4 = vad.feed(vec![2000; 1200], 0.09);
-        assert!(out4.started && !out4.ended && !out4.discarded);
-        assert!(out4.forward.len() >= 4);
-        // Continue speaking (>= 6 total voiced chunks -> real utterance).
-        vad.feed(vec![2200; 1200], 0.11);
-        vad.feed(vec![2200; 1200], 0.10);
-        // Trailing silence (~12 * 50ms = 600ms) closes the utterance.
+        // Speech onset (>= 8 voiced 20 ms chunks = 160 ms).
+        for _ in 0..7 {
+            assert!(!vad.feed(vec![2000; 480], 0.09).started);
+        }
+        let out8 = vad.feed(vec![2000; 480], 0.09);
+        assert!(out8.started && !out8.ended && !out8.discarded);
+        assert!(out8.forward.len() >= 8);
+        // Continue speaking (>= 13 total voiced chunks = 260 ms -> real utterance).
+        for _ in 0..5 {
+            vad.feed(vec![2200; 480], 0.11);
+        }
+        // Trailing silence (25 * 20ms = 500ms) closes the utterance.
         let mut ended = false;
         let mut discarded = false;
-        for _ in 0..16 {
-            let out = vad.feed(vec![5; 1200], 0.003);
+        for _ in 0..30 {
+            let out = vad.feed(vec![5; 480], 0.003);
             if out.ended {
                 ended = true;
                 break;
@@ -2240,16 +2241,16 @@ mod tests {
     fn continuous_vad_discards_short_noise_burst() {
         let mut vad = ContinuousVad::default();
         for _ in 0..6 {
-            vad.feed(vec![10; 1200], 0.005);
+            vad.feed(vec![10; 480], 0.005);
         }
-        // Only 4 voiced chunks (< 300ms / 6 chunks) -> discarded with 0 STT calls.
-        for _ in 0..4 {
-            vad.feed(vec![1800; 1200], 0.08);
+        // Only 8 voiced chunks (160ms < 260ms / 13 chunks) -> discarded with 0 STT calls.
+        for _ in 0..8 {
+            vad.feed(vec![1800; 480], 0.08);
         }
         let mut ended = false;
         let mut discarded = false;
-        for _ in 0..16 {
-            let out = vad.feed(vec![5; 1200], 0.003);
+        for _ in 0..30 {
+            let out = vad.feed(vec![5; 480], 0.003);
             ended |= out.ended;
             discarded |= out.discarded;
         }
@@ -2323,11 +2324,11 @@ mod tests {
         // Short cough / echo spike -> not yet barge-in (< 3 chunks).
         assert!(!gate.feed(vec![5000; 1200], 0.55, true, true, false).trigger_barge_in);
         assert!(!gate.feed(vec![5000; 1200], 0.55, true, true, false).trigger_barge_in);
-        // 3rd consecutive loud chunk (150ms near-field speech) -> instant barge-in!
-        let s4 = gate.feed(vec![5000; 1200], 0.55, true, true, false);
+        // 3rd consecutive loud 20ms chunk (60ms near-field speech) -> instant barge-in!
+        let s4 = gate.feed(vec![5000; 480], 0.55, true, true, false);
         assert!(s4.trigger_barge_in && s4.forward.len() == 1);
         // Push-to-Talk always bypasses echo guard and triggers barge-in cleanly.
-        let s_ptt = gate.feed(vec![400; 1200], 0.08, true, true, true);
+        let s_ptt = gate.feed(vec![400; 480], 0.08, true, true, true);
         assert!(s_ptt.trigger_barge_in && s_ptt.forward.len() == 1);
     }
 
@@ -2335,20 +2336,20 @@ mod tests {
     fn live_audio_gate_token_saver_pauses_after_trailing_silence() {
         let mut gate = LiveAudioGate::default();
         // Ambient dead air before any speech -> not forwarded in token_saver mode.
-        let idle = gate.feed(vec![5; 1200], 0.005, false, true, false);
+        let idle = gate.feed(vec![5; 480], 0.005, false, true, false);
         assert!(idle.forward.is_empty());
         // Speech opens -> flushes pre-roll + chunk.
-        let onset = gate.feed(vec![1800; 1200], 0.09, false, true, false);
+        let onset = gate.feed(vec![1800; 480], 0.09, false, true, false);
         assert!(!onset.forward.is_empty());
-        // After 18 chunks (~900ms) of trailing silence, dead air pauses again.
+        // After 35 chunks (~700ms at 20ms/chunk) of trailing silence, dead air pauses again.
         let mut forwarded = 0usize;
-        for _ in 0..22 {
-            let step = gate.feed(vec![5; 1200], 0.004, false, true, false);
+        for _ in 0..40 {
+            let step = gate.feed(vec![5; 480], 0.004, false, true, false);
             forwarded += step.forward.len();
         }
-        assert_eq!(forwarded, 18);
+        assert_eq!(forwarded, 35);
         // With token_saver off, idle audio streams continuously.
-        let always = gate.feed(vec![5; 1200], 0.004, false, false, false);
+        let always = gate.feed(vec![5; 480], 0.004, false, false, false);
         assert_eq!(always.forward.len(), 1);
     }
 
@@ -2424,7 +2425,7 @@ impl Default for LiveAudioGate {
     fn default() -> Self {
         Self {
             noise_floor: 0.012,
-            pre_roll: VecDeque::with_capacity(8),
+            pre_roll: VecDeque::with_capacity(20),
             in_speech: false,
             silent_chunks: 0,
             barge_streak: 0,
@@ -2492,7 +2493,7 @@ impl LiveAudioGate {
         if !self.in_speech {
             if !voiced {
                 self.noise_floor = (0.94 * self.noise_floor + 0.06 * rms).clamp(0.004, 0.030);
-                if self.pre_roll.len() >= 8 {
+                if self.pre_roll.len() >= 20 {
                     self.pre_roll.pop_front();
                 }
                 self.pre_roll.push_back(samples);
@@ -2519,7 +2520,7 @@ impl LiveAudioGate {
             };
         }
         self.silent_chunks += 1;
-        if self.silent_chunks >= 18 {
+        if self.silent_chunks >= 35 {
             self.in_speech = false;
             self.silent_chunks = 0;
             self.pre_roll.clear();
@@ -2531,7 +2532,7 @@ impl LiveAudioGate {
     }
 }
 
-/// Adaptive voice-activity detector for hands-free continuous listening on 50 ms PCM16 chunks.
+/// Adaptive voice-activity detector for hands-free continuous listening on 20 ms PCM16 chunks.
 pub struct ContinuousVad {
     noise_floor: f64,
     pre_roll: VecDeque<Vec<i16>>,
@@ -2554,7 +2555,7 @@ impl Default for ContinuousVad {
     fn default() -> Self {
         Self {
             noise_floor: 0.012,
-            pre_roll: VecDeque::with_capacity(8),
+            pre_roll: VecDeque::with_capacity(20),
             speaking: false,
             voiced_streak: 0,
             voiced_chunks: 0,
@@ -2587,12 +2588,12 @@ impl ContinuousVad {
             if !voiced {
                 self.noise_floor = (0.94 * self.noise_floor + 0.06 * rms).clamp(0.005, 0.05);
             }
-            if self.pre_roll.len() >= 8 {
+            if self.pre_roll.len() >= 20 {
                 self.pre_roll.pop_front();
             }
             self.pre_roll.push_back(samples);
             self.voiced_streak = if voiced { self.voiced_streak + 1 } else { 0 };
-            if self.voiced_streak >= 4 {
+            if self.voiced_streak >= 8 {
                 self.speaking = true;
                 self.silent_chunks = 0;
                 self.voiced_chunks = self.voiced_streak;
@@ -2624,12 +2625,12 @@ impl ContinuousVad {
         } else {
             self.silent_chunks += 1;
         }
-        let closed = self.silent_chunks >= 12 || self.utterance_chunks >= 400;
+        let closed = self.silent_chunks >= 25 || self.utterance_chunks >= 1000;
         let mut ended = false;
         let mut discarded = false;
         if closed {
             let min_peak = (self.noise_floor * 3.5).max(0.05);
-            if self.voiced_chunks < 6 || self.peak_rms < min_peak {
+            if self.voiced_chunks < 13 || self.peak_rms < min_peak {
                 discarded = true;
             } else {
                 ended = true;

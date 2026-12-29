@@ -1,5 +1,5 @@
 //! Native 24 kHz mono PCM16 microphone capture via WinMM (`waveIn*`).
-//! Streams ~50 ms buffers plus normalized RMS amplitude for Push-to-Talk.
+//! Streams 20 ms buffers plus normalized RMS amplitude for Push-to-Talk.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,8 +17,8 @@ use windows::Win32::Media::Audio::{
 pub const SAMPLE_RATE: u32 = 24_000;
 const CHANNELS: u16 = 1;
 const BITS_PER_SAMPLE: u16 = 16;
-const CHUNK_SAMPLES: usize = 1200; // 50 ms at 24 kHz
-const BUFFER_COUNT: usize = 6;
+const CHUNK_SAMPLES: usize = 480; // 20 ms at 24 kHz
+const BUFFER_COUNT: usize = 10; // 200 ms ring prevents drops under CPU spikes
 const WIM_DATA: u32 = 0x03C0;
 
 #[derive(Debug, Clone)]
@@ -226,7 +226,7 @@ fn run_capture_thread(
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(12));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 
     ctx.active.store(false, Ordering::Release);
@@ -261,7 +261,7 @@ pub enum SpeakerCmd {
     Shutdown,
 }
 
-const ECHO_TAIL_MS: u64 = 300;
+const ECHO_TAIL_MS: u64 = 140;
 
 /// Tracks active WinMM playback plus a fixed acoustic reverb tail so the mic
 /// suppresses speaker self-echo without ever accumulating drift across chunks.
@@ -482,7 +482,7 @@ fn run_playback_thread(
     };
 
     loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(15)) {
+        match rx.recv_timeout(std::time::Duration::from_millis(12)) {
             Ok(SpeakerCmd::Play(pcm)) => {
                 reap_done(&mut in_flight);
                 let aligned = pcm.len() & !1;
@@ -493,7 +493,7 @@ fn run_playback_thread(
                     pending_since = Some(Instant::now());
                 }
                 pending.extend_from_slice(&pcm[..aligned]);
-                let target_bytes = if in_flight.is_empty() { 3840 } else { 1920 }; // 80ms start, 40ms steady
+                let target_bytes = if in_flight.is_empty() { 4800 } else { 2400 }; // 100ms start, 50ms steady (prevents choppy underruns)
                 if pending.len() >= target_bytes {
                     write_pending(&mut in_flight, &mut pending, &mut pending_since);
                 }
@@ -507,7 +507,7 @@ fn run_playback_thread(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 reap_done(&mut in_flight);
                 if !pending.is_empty()
-                    && pending_since.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(30))
+                    && pending_since.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(35))
                 {
                     write_pending(&mut in_flight, &mut pending, &mut pending_since);
                 }

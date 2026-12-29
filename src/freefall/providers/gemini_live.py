@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import socket
 import ssl
 import time
 from dataclasses import dataclass, field
@@ -79,6 +80,8 @@ class LiveSessionConfig:
     disable_automatic_vad: bool = False
     silence_duration_ms: int | None = None
     prefix_padding_ms: int | None = None
+    start_of_speech_sensitivity: str | None = None
+    end_of_speech_sensitivity: str | None = None
     turn_coverage: str | None = None
     media_resolution: str | None = None
     thinking_level: str | None = None
@@ -148,6 +151,10 @@ def build_setup_message(
         aad["silenceDurationMs"] = int(cfg.silence_duration_ms)
     if cfg.prefix_padding_ms is not None:
         aad["prefixPaddingMs"] = int(cfg.prefix_padding_ms)
+    if cfg.start_of_speech_sensitivity:
+        aad["startOfSpeechSensitivity"] = cfg.start_of_speech_sensitivity
+    if cfg.end_of_speech_sensitivity:
+        aad["endOfSpeechSensitivity"] = cfg.end_of_speech_sensitivity
     if aad:
         rt_cfg["automaticActivityDetection"] = aad
     if cfg.turn_coverage:
@@ -262,6 +269,14 @@ class GeminiLiveSession:
         )
         self._ws = await self._ws_cm.__aenter__()
         try:
+            # Disable Nagle's algorithm so 20 ms realtime audio frames flush immediately.
+            transport = getattr(self._ws, "transport", None)
+            sock = transport.get_extra_info("socket") if transport is not None else None
+            if sock is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except (OSError, AttributeError):
+                    pass
             if timing is not None:
                 timing.mark_headers()
 

@@ -63,6 +63,38 @@ _PROFILE_FORGET = re.compile(
     r"^(?:please\s+)?(?:forget\s+(?:that|this|my)\s+|bhool\s+jao\s+)(?P<val>.+)$",
     re.I,
 )
+_VOL_UP = re.compile(
+    r"^(?:please\s+)?(?:(?:volume|sound|audio|awaaz|awaz)\s+(?:up|badhao|badha\s+do|tez\s+karo|zyada|high|louder)|increase\s+(?:the\s+)?volume|louder|turn\s+(?:it\s+|the\s+volume\s+)?up)[.!?]*$",
+    re.I,
+)
+_VOL_DOWN = re.compile(
+    r"^(?:please\s+)?(?:(?:volume|sound|audio|awaaz|awaz)\s+(?:down|kam\s+karo|kam\s+kar\s+do|ghatao|low|quieter)|decrease\s+(?:the\s+)?volume|quieter|turn\s+(?:it\s+|the\s+volume\s+)?down)[.!?]*$",
+    re.I,
+)
+_VOL_MUTE = re.compile(
+    r"^(?:please\s+)?(?:mute|unmute|(?:volume|sound|audio|awaaz|awaz)\s+(?:mute|unmute|band\s+karo|chalu\s+karo))[.!?]*$",
+    re.I,
+)
+_MEDIA_TOGGLE = re.compile(
+    r"^(?:please\s+)?(?:pause|resume|play\s*/?\s*pause|(?:pause|resume|play|stop)\s+(?:the\s+)?(?:music|song|video|audio|track)|(?:gaana|song|video|music)\s+(?:roko|ruk\s+jao|pause\s+karo|chalao|resume\s+karo))[.!?]*$",
+    re.I,
+)
+_MEDIA_NEXT = re.compile(
+    r"^(?:please\s+)?(?:next\s+(?:song|track|video)|(?:agla|next)\s+(?:gaana|song|track))[.!?]*$",
+    re.I,
+)
+_MEDIA_PREV = re.compile(
+    r"^(?:please\s+)?(?:(?:prev|previous)\s+(?:song|track|video)|(?:pichla|pichhla)\s+(?:gaana|song|track))[.!?]*$",
+    re.I,
+)
+_VK_CODES: dict[str, int] = {
+    "volume_up": 0xAF,
+    "volume_down": 0xAE,
+    "volume_mute": 0xAD,
+    "media_toggle": 0xB3,
+    "media_next": 0xB0,
+    "media_prev": 0xB1,
+}
 
 
 @dataclass(frozen=True)
@@ -99,6 +131,18 @@ def match_fastlane(text: str) -> FastLaneIntent | None:
         return FastLaneIntent("clipboard_read", clean)
     if _SYS_STATUS.search(clean):
         return FastLaneIntent("system_status", clean)
+    if _VOL_UP.match(clean):
+        return FastLaneIntent("volume_up", clean)
+    if _VOL_DOWN.match(clean):
+        return FastLaneIntent("volume_down", clean)
+    if _VOL_MUTE.match(clean):
+        return FastLaneIntent("volume_mute", clean)
+    if _MEDIA_TOGGLE.match(clean):
+        return FastLaneIntent("media_toggle", clean)
+    if _MEDIA_NEXT.match(clean):
+        return FastLaneIntent("media_next", clean)
+    if _MEDIA_PREV.match(clean):
+        return FastLaneIntent("media_prev", clean)
     return None
 
 
@@ -296,8 +340,34 @@ def _clipboard_summary() -> str:
     return f"**Clipboard** ({len(cleaned)} chars):\n`{preview}{suffix}`"
 
 
+def _press_windows_vk(kind: str) -> str:
+    if sys.platform != "win32":
+        return f"Media key `{kind}` is only supported on Windows."
+    vk = _VK_CODES.get(kind)
+    if vk is None:
+        return f"Unknown media key: {kind}"
+    # Double-tap volume keys for a perceptible +/-4% step; single-tap for mute/media.
+    taps = 2 if kind in ("volume_up", "volume_down") else 1
+    keyeventf_keyup = 0x0002
+    user32 = ctypes.windll.user32
+    for _ in range(taps):
+        user32.keybd_event(vk, 0, 0, 0)
+        user32.keybd_event(vk, 0, keyeventf_keyup, 0)
+    labels = {
+        "volume_up": "Volume increased",
+        "volume_down": "Volume decreased",
+        "volume_mute": "Audio mute toggled",
+        "media_toggle": "Playback play/pause toggled",
+        "media_next": "Skipped to next track",
+        "media_prev": "Returned to previous track",
+    }
+    return f"{labels.get(kind, kind)} (0 AI tokens, local fast-lane)."
+
+
 async def execute_fastlane(intent: FastLaneIntent, cfg: Any) -> str:
-    """Execute a matched read-only fast-lane intent with zero vision tokens."""
+    """Execute a matched local fast-lane intent with zero vision/AI tokens."""
+    if intent.kind in _VK_CODES:
+        return _press_windows_vk(intent.kind)
     if intent.kind == "openrouter_usage":
         return await _fetch_openrouter_usage(cfg)
     if intent.kind == "system_status":

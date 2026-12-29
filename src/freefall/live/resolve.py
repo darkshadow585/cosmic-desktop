@@ -43,11 +43,41 @@ ROLE_WORDS: dict[str, set[str]] = {
     "textbox": TEXT_ROLES,
     "searchbox": TEXT_ROLES,
     "bar": TEXT_ROLES,
+    "url": TEXT_ROLES,
+    "address": TEXT_ROLES,
+    "type": TEXT_ROLES,
+    "write": TEXT_ROLES,
+    "likh": TEXT_ROLES,
     "button": BUTTON_ROLES,
+    "btn": BUTTON_ROLES,
     "link": {"AXLink"},
     "checkbox": {"AXCheckBox"},
     "tab": {"AXTab", "AXRadioButton"},
     "menu": {"AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"},
+}
+# Lightweight English/Hinglish UI synonyms so direct AX hits succeed without an LLM chooser.
+UI_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "url": ("address", "search", "location", "omnibox", "link"),
+    "address": ("url", "search", "location"),
+    "find": ("search", "lookup", "filter", "khoj"),
+    "search": ("find", "address", "lookup", "khoj"),
+    "khoj": ("search", "find"),
+    "khojo": ("search", "find"),
+    "submit": ("search", "send", "go", "ok", "apply", "done", "enter", "save"),
+    "send": ("submit", "post", "reply", "go", "bhej"),
+    "play": ("watch", "stream", "start", "open", "resume", "chala"),
+    "watch": ("play", "video", "open"),
+    "chala": ("play", "open", "start"),
+    "close": ("dismiss", "cancel", "exit", "hide", "band"),
+    "band": ("close", "cancel", "stop"),
+    "back": ("previous", "return"),
+    "next": ("forward", "continue"),
+    "type": ("search", "input", "write", "message", "ask", "enter"),
+    "write": ("type", "input", "message", "compose"),
+    "here": (),
+    "video": ("watch", "play", "clip", "song", "radio"),
+    "song": ("music", "audio", "radio", "video", "play", "gana"),
+    "gana": ("song", "music", "audio", "video", "play"),
 }
 ORDINALS = {
     "first": 1,
@@ -97,6 +127,7 @@ STOP = {
     "open",
     "press",
     "tap",
+    "here",
 }
 INTERACTIVE = (
     TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
@@ -133,18 +164,35 @@ def describe(c: dict) -> str:
     return f"{c.get('role', '')} '{name}'".strip()
 
 
+def _word_matches_set(w: str, cw: set[str]) -> float:
+    if w in cw:
+        return 1.0
+    if any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2 and len(w) > 2):
+        return 0.9
+    syns = UI_SYNONYMS.get(w, ())
+    if syns and any(s in cw for s in syns):
+        return 0.85
+    return 0.0
+
+
 def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) -> float:
-    cw = set(words(candidate_text(c)))
+    raw_text = candidate_text(c).lower()
+    cw = set(words(raw_text))
     if not target_words:
         s = 0.6 if roles else 0.0
     else:
-        hit = sum(
-            1 for w in target_words if w in cw or any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2)
-        )
-        s = hit / len(target_words)
+        total = sum(_word_matches_set(w, cw) for w in target_words)
+        s = total / len(target_words)
+        # Phrase substring boost catches multi-word matches inside noisy accessible labels.
+        phrase = " ".join(target_words)
+        if len(phrase) >= 3 and phrase in raw_text:
+            s = max(s, 0.85) + 0.15
     role = c.get("role", "")
     if roles:
-        s = s + 0.3 if role in roles else s * 0.5
+        if role in roles:
+            s = s + 0.3
+        else:
+            s = s * 0.5
     if role == "AXStaticText":
         s *= 0.8
     elif role not in INTERACTIVE:
@@ -273,7 +321,7 @@ _GROUND_COORD_RE = re.compile(
 
 
 AxQuery = Callable[[], Awaitable[list[dict] | None]]
-AX_POLL_S = 0.25
+AX_POLL_S = 0.10
 
 
 class Resolver:
