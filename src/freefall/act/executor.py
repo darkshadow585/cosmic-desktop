@@ -65,18 +65,40 @@ class Executor:
                     cmd = Command("click", {"x": cx, "y": cy, "button": "left"}, cmd.raw)
                 elif cmd.verb == "el_type":
                     click_cmd = Command("click", {"x": cx, "y": cy, "button": "left"}, f"click {cx} {cy}")
-                    type_cmd = Command("type", {"text": str(cmd.args.get("text", ""))}, cmd.raw)
+                    text_val = str(cmd.args.get("text", ""))
+                    type_cmd = Command("type", {"text": text_val}, cmd.raw)
                     mapping = Mapping.for_frame(frame)
+                    paste_fn = getattr(self.backend, "paste_text", None)
+                    body_val = text_val.rstrip("\r\n")
+                    trail_enters = len(text_val) - len(body_val)
+                    use_paste = (
+                        self.live
+                        and not self.held.keys
+                        and callable(paste_fn)
+                        and bool(body_val)
+                        and (len(body_val) >= 24 or "\n" in body_val)
+                    )
                     try:
                         evs = plan_events(click_cmd, mapping, deepcopy(self.held))
                         evs.append(OSEvent("sleep", ms=45))
-                        evs.extend(plan_events(type_cmd, mapping, deepcopy(self.held)))
+                        if not use_paste:
+                            evs.extend(plan_events(type_cmd, mapping, deepcopy(self.held)))
                         res.events = evs
                     except Exception as exc:
                         res.error = str(exc)
                         return res
                     try:
                         await self._post_events(res)
+                        if use_paste and res.error is None and not self.killswitch.stopped:
+                            if paste_fn(body_val):
+                                if trail_enters > 0:
+                                    enter_cmd = Command("press", {"keys": ["return"]}, "press return")
+                                    for _ in range(min(trail_enters, 2)):
+                                        res.events = plan_events(enter_cmd, mapping, deepcopy(self.held))
+                                        await self._post_events(res)
+                            else:
+                                res.events = plan_events(type_cmd, mapping, deepcopy(self.held))
+                                await self._post_events(res)
                     except BaseException:
                         self.release_all()
                         raise
@@ -108,6 +130,23 @@ class Executor:
             res.error = type_refusal(len(cmd.args.get("text", "")), limit)
             if res.error:
                 return res
+        if cmd.verb == "type" and self.live and not self.held.keys:
+            text_val = str(cmd.args.get("text", ""))
+            body_val = text_val.rstrip("\r\n")
+            trail_enters = len(text_val) - len(body_val)
+            paste_fn = getattr(self.backend, "paste_text", None)
+            if callable(paste_fn) and body_val and (len(body_val) >= 24 or "\n" in body_val):
+                if not self.killswitch.stopped and paste_fn(body_val):
+                    res.events = [OSEvent("unicode", text=body_val)]
+                    if trail_enters > 0:
+                        enter_cmd = Command("press", {"keys": ["return"]}, "press return")
+                        mapping = Mapping.for_frame(frame) if frame is not None else None
+                        for _ in range(min(trail_enters, 2)):
+                            res.events = plan_events(enter_cmd, mapping, deepcopy(self.held))
+                            await self._post_events(res)
+                    res.posted_t = self.clock.now()
+                    res.injected = res.error is None
+                    return res
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
             res.events = plan_events(cmd, mapping, deepcopy(self.held))

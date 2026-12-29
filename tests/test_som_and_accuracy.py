@@ -421,3 +421,121 @@ def test_local_executor_translates_drive_el_press_and_el_type():
     r2 = asyncio.run(ex.execute(cmd_press, frame))
     assert r2.error is None
     assert any(e.kind == "mouse_down" for e in r2.events)
+
+
+def test_turbo_double_hash_n_and_norm1000_no_double_scale():
+    """Verify Turbo #1: `double #N` resolves element center pixels and is NOT rescaled by grid_to_frame."""
+    from freefall.commands import Command, LineParser, Rejected, parse_line
+    from freefall.elements import ElementTable
+
+    tbl = ElementTable(
+        "t_exp",
+        1,
+        1280,
+        720,
+        {
+            51: {"role": "listitem", "title": "CosmicAuditTest", "x": 200, "y": 320, "w": 110, "h": 40},
+            52: {"role": "listitem", "title": "Disabled", "x": 10, "y": 10, "w": 20, "h": 20, "enabled": False},
+        },
+    )
+    cmd = parse_line("double #51", width=1280, height=720, elements=tbl)
+    assert isinstance(cmd, Command)
+    assert cmd.verb == "double"
+    assert (cmd.args["x"], cmd.args["y"]) == (255, 340)
+    assert cmd.raw == "double 255 340"
+    assert cmd.as_written == "double #51"
+
+    # Under norm1000 LineParser (Gemini), pixel center (255, 340) must NOT be scaled again!
+    lp = LineParser(width=1280, height=720, space="norm1000", elements=tbl)
+    out = lp.feed("double #51\n")
+    assert len(out) == 1 and isinstance(out[0], Command)
+    assert (out[0].args["x"], out[0].args["y"]) == (255, 340)
+
+    rej = parse_line("double #52", width=1280, height=720, elements=tbl)
+    assert isinstance(rej, Rejected) and "disabled" in rej.reason
+
+
+def test_turbo_smart_router_defaults_fast_and_brain_routes_on_turn1():
+    """Verify Turbo #1: SmartRouterProvider defaults to fast and Brain._run calls select_for_task."""
+    from freefall.providers.smart import SmartRouterProvider
+
+    class StubProv:
+        coordinate_space = "norm1000"
+        supports_images = True
+
+        def __init__(self, name: str):
+            self.name = name
+            self.timing = None
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            yield 'done "ok"\n'
+
+    deep = StubProv("gemini:gemini-helium")
+    fast = StubProv("gemini:gemini-3.5-flash-lite")
+    sr = SmartRouterProvider(deep=deep, fast=fast)
+    assert sr.mode == "fast"
+    assert sr.name == "gemini:gemini-3.5-flash-lite"
+    assert sr.select_for_task("Draw a 3D house in Paint") == "deep"
+    assert sr.select_for_task("In File Explorer, create a folder named Test") == "fast"
+
+
+def test_turbo_gemini_media_resolution_low_and_retry_drop():
+    """Verify Turbo #2: Gemini build_payload emits MEDIA_RESOLUTION_LOW when set and drops cleanly on HTTP 400."""
+    from freefall.providers.base import Frame as PFrame, Message, ProviderError
+    from freefall.providers.gemini import _drop_unsupported_for_retry, build_payload
+
+    img = PFrame(b"jpegbytes", 1280, 720, 0.0)
+    payload = build_payload([Message("user", "go")], [img], 400, {"thinkingLevel": "minimal"}, media_resolution="MEDIA_RESOLUTION_LOW")
+    assert payload["generationConfig"]["mediaResolution"] == "MEDIA_RESOLUTION_LOW"
+    assert payload["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "minimal"}
+
+    # No mediaResolution when no images attached
+    payload_text = build_payload([Message("user", "go")], [], 400, {"thinkingLevel": "minimal"}, media_resolution="MEDIA_RESOLUTION_LOW")
+    assert "mediaResolution" not in payload_text["generationConfig"]
+
+    # Retry drops mediaResolution first, then thinkingConfig
+    err400 = ProviderError("HTTP 400 from gemini: unsupported mediaResolution")
+    assert _drop_unsupported_for_retry(payload, err400) == "mediaResolution"
+    assert "mediaResolution" not in payload["generationConfig"]
+    assert _drop_unsupported_for_retry(payload, err400) == "thinkingConfig"
+    assert "thinkingConfig" not in payload["generationConfig"]
+
+
+def test_turbo_local_uia_verify_done_and_fs_mkdir(tmp_path):
+    """Verify Turbo #4 (fs.mkdir) & Turbo #5 (conservative local UIA step_done check)."""
+    from freefall.brain.loop import Brain, BrainConfig
+    from freefall.elements import ElementTable
+    from freefall.local_tools import LocalToolRunner
+
+    # 1. fs.mkdir safe jail
+    runner = LocalToolRunner(extra_roots=(tmp_path,))
+    res = asyncio.run(runner.run("fs.mkdir", {"path": str(tmp_path / "NestedA" / "SubB")}))
+    assert res.ok and (tmp_path / "NestedA" / "SubB").is_dir()
+
+    # 2. Local UIA step_done verification
+    b = Brain.__new__(Brain)
+    b.cfg = BrainConfig(local_uia_verify_done=True)
+    b._plan_engine = None
+    b._run_verbs = ["el_type", "press"]
+    b.task = "Type text, replace Draft with Verified, save with ctrl+s, and finish once 'Status: Verified' is visible."
+    frame = Frame(b"", 1280, 720, 1.0, seq=7)
+    b.table = ElementTable(
+        "t7",
+        7,
+        1280,
+        720,
+        {
+            1: {"role": "window", "title": "audit.txt - Notepad", "x": 0, "y": 0, "w": 1280, "h": 720},
+            2: {"role": "field", "title": "Text Editor", "value": "Cosmic Audit Run\nStatus: Verified", "x": 10, "y": 60, "w": 800, "h": 400},
+        },
+    )
+    assert b._uia_local_verify_done(frame, "Saved Status: Verified") == 0.96
+
+    # Unsaved "*" indicator must refuse local fast-verify and fall back to cloud decider
+    b.table.elements[1]["title"] = "*audit.txt - Notepad"
+    assert b._uia_local_verify_done(frame, "Saved Status: Verified") is None
+
+    # Missing target text must refuse local fast-verify
+    b.table.elements[1]["title"] = "audit.txt - Notepad"
+    b.table.elements[2]["value"] = "Cosmic Audit Run\nStatus: Draft"
+    assert b._uia_local_verify_done(frame, "Saved Status: Verified") is None

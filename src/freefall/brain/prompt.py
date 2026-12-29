@@ -184,6 +184,7 @@ cdp_navigate "https://example.com"   (navigate active tab directly)
 ELEMENT_PROMPT = """
 Element commands (this turn lists the app's accessibility/OCR elements as #N):
 press #N                  (press a button, link, checkbox, tab or menu item; on a text field it focuses it)
+double #N                 (double-click element #N, e.g. to open a File Explorer folder or desktop icon)
 type #N "text"            (focus field #N and type into it)
 focus #N                  (focus element #N)
 wait_for "Label" [MS]     (speculatively wait locally for a label to appear; default 4000 ms, cancels trailing lines on timeout)

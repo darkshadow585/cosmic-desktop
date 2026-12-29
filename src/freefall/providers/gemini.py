@@ -76,7 +76,14 @@ def output_budget(max_tokens: int, thinking: dict | None) -> int:
     return max(max_tokens, min(max_tokens + headroom, MAX_OUTPUT_CAP))
 
 
-def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: int, thinking: dict | None) -> dict:
+def build_payload(
+    messages: list[Message],
+    images: Sequence[Frame],
+    max_tokens: int,
+    thinking: dict | None,
+    *,
+    media_resolution: str | None = None,
+) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     contents: list[dict] = []
     for m in messages:
@@ -92,16 +99,32 @@ def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: 
     gen: dict = {"maxOutputTokens": output_budget(max_tokens, thinking), "temperature": 0.2}
     if thinking:
         gen["thinkingConfig"] = dict(thinking)
+    if images and media_resolution:
+        gen["mediaResolution"] = media_resolution
     payload: dict = {"contents": contents, "generationConfig": gen}
     if system:
         payload["systemInstruction"] = {"parts": [{"text": system}]}
     return payload
 
 
-def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
-    """Retry a bad request once, reusing the frames encoded for this turn."""
+def _drop_unsupported_for_retry(payload: dict, exc: ProviderError) -> str | None:
+    """Retry a bad request once, dropping unsupported optional generationConfig keys."""
     # Only the prefix comes from the HTTP status. The error body or an SSE
     # error on a successful response can also mention "HTTP 400".
+    if not str(exc).startswith("HTTP 400 from "):
+        return None
+    gen = payload["generationConfig"]
+    if "mediaResolution" in gen:
+        gen.pop("mediaResolution", None)
+        return "mediaResolution"
+    if "thinkingConfig" in gen:
+        gen.pop("thinkingConfig", None)
+        return "thinkingConfig"
+    return None
+
+
+def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
+    """Backwards-compatible helper for tests checking thinkingConfig fallback."""
     if not str(exc).startswith("HTTP 400 from "):
         return False
     return payload["generationConfig"].pop("thinkingConfig", None) is not None
@@ -114,13 +137,21 @@ class GeminiProvider:
     # converts them to the frame's pixels (commands.grid_to_frame).
     coordinate_space = "norm1000"
 
-    def __init__(self, model: str, api_key: str | None, base_url: str, thinking: dict | None | str = "auto"):
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str,
+        thinking: dict | None | str = "auto",
+        media_resolution: str | None = "MEDIA_RESOLUTION_LOW",
+    ):
         self.model = model.removeprefix("models/")
         self.name = f"gemini:{self.model}"
         self._key = api_key
         self.base_url = base_url
         # Flash models think by default; for a control loop latency matters more.
         self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
+        self.media_resolution = media_resolution
         self.timing = StreamTiming()
 
     async def stream(
@@ -136,8 +167,14 @@ class GeminiProvider:
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
         self.timing = StreamTiming()
-        payload = build_payload(messages, images, max_tokens, self.thinking)
-        retried = False
+        payload = build_payload(
+            messages,
+            images,
+            max_tokens,
+            self.thinking,
+            media_resolution=self.media_resolution,
+        )
+        dropped: list[str] = []
         while True:
             yielded = False
             try:
@@ -162,7 +199,7 @@ class GeminiProvider:
                                 # Any output rules out retrying the first request.
                                 # Only a nonblank reply confirms the fallback.
                                 if not yielded:
-                                    yielded = not retried or not text.isspace()
+                                    yielded = not dropped or not text.isspace()
                                 yield text
                         if cand.get("finishReason") == "MAX_TOKENS":
                             self.timing.truncated = True
@@ -171,13 +208,17 @@ class GeminiProvider:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
             except ProviderError as exc:
-                if not yielded and _drop_thinking_for_retry(payload, exc):
-                    retried = True
+                dropped_key = None if yielded else _drop_unsupported_for_retry(payload, exc)
+                if dropped_key:
+                    dropped.append(dropped_key)
                     self.timing = StreamTiming()
                     continue
                 raise
-            if retried and yielded:
-                self.thinking = None
+            if yielded:
+                if "mediaResolution" in dropped:
+                    self.media_resolution = None
+                if "thinkingConfig" in dropped:
+                    self.thinking = None
             self.timing.mark_done()
             return
 

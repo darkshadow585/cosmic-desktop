@@ -59,6 +59,7 @@ LOCAL_TOOL_NAMES: tuple[str, ...] = (
     "fs.list",
     "fs.read",
     "fs.write",
+    "fs.mkdir",
     "fs.search",
     "doc.extract_text",
     "doc.csv_summary",
@@ -108,6 +109,18 @@ _ALLOWED_APPS: dict[str, list[str]] = {
     "taskmgr": ["taskmgr.exe"],
     "task manager": ["taskmgr.exe"],
     "settings": ["cmd.exe", "/c", "start", "", "ms-settings:"],
+    "mouse settings": ["cmd.exe", "/c", "start", "", "ms-settings:easeofaccess-mousepointer"],
+    "mouse pointer": ["cmd.exe", "/c", "start", "", "ms-settings:easeofaccess-mousepointer"],
+    "mouse pointer and touch": ["cmd.exe", "/c", "start", "", "ms-settings:easeofaccess-mousepointer"],
+    "display settings": ["cmd.exe", "/c", "start", "", "ms-settings:display"],
+    "sound settings": ["cmd.exe", "/c", "start", "", "ms-settings:sound"],
+    "bluetooth settings": ["cmd.exe", "/c", "start", "", "ms-settings:bluetooth"],
+    "wifi settings": ["cmd.exe", "/c", "start", "", "ms-settings:network-wifi"],
+    "network settings": ["cmd.exe", "/c", "start", "", "ms-settings:network-wifi"],
+    "personalization settings": ["cmd.exe", "/c", "start", "", "ms-settings:personalization"],
+    "apps settings": ["cmd.exe", "/c", "start", "", "ms-settings:appsfeatures"],
+    "microphone settings": ["cmd.exe", "/c", "start", "", "ms-settings:privacy-microphone"],
+    "windows update": ["cmd.exe", "/c", "start", "", "ms-settings:windowsupdate"],
     "snippingtool": ["snippingtool.exe"],
     "chrome": ["cmd.exe", "/c", "start", "", "chrome"],
     "edge": ["cmd.exe", "/c", "start", "", "msedge"],
@@ -440,6 +453,11 @@ class LocalToolRunner:
                     summary += f" [backup: {Path(data['backup']).name}]"
                 return ToolResult(tool, True, summary, data, round((time.monotonic() - t0) * 1000, 1), mutated=True)
 
+            if tool == "fs.mkdir":
+                data = await asyncio.to_thread(self._fs_mkdir, args)
+                summary = f"fs.mkdir -> {data['path']} ({'created' if data['created'] else 'exists'})"
+                return ToolResult(tool, True, summary, data, round((time.monotonic() - t0) * 1000, 1), mutated=True)
+
             if tool == "fs.search":
                 data = await asyncio.to_thread(self._fs_search, args)
                 hits = data["hits"]
@@ -761,6 +779,15 @@ class LocalToolRunner:
         with target.open(mode, encoding="utf-8", newline="\n") as fh:
             fh.write(content)
         return {"path": str(target), "bytes": target.stat().st_size, "backup": backup_path}
+
+    def _fs_mkdir(self, args: dict[str, Any]) -> dict[str, Any]:
+        raw = str(args.get("path") or args.get("value") or "").strip()
+        if not raw:
+            raise ValueError('fs.mkdir requires {"path": "..."}')
+        target = self.resolve_safe_path(raw)
+        created = not target.exists()
+        target.mkdir(parents=True, exist_ok=True)
+        return {"path": str(target), "created": created}
 
     def _fs_search(self, args: dict[str, Any]) -> dict[str, Any]:
         raw = str(args.get("path") or "Documents")

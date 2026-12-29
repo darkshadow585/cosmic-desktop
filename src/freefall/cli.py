@@ -1023,6 +1023,10 @@ async def _run_async(args, cfg: Config) -> int:
         except Exception:
             drive_elements = None
 
+    use_token_saver = cfg.token_saver or (live and "token_saver" not in cfg.named)
+    use_vision_last = cfg.vision_last or use_token_saver or (live and "vision_last" not in cfg.named)
+    use_skill_cache = cfg.skill_cache or (live and "skill_cache" not in cfg.named)
+
     brain = Brain(
         provider=provider,
         decider=decider,
@@ -1044,12 +1048,18 @@ async def _run_async(args, cfg: Config) -> int:
             max_turns=cfg.turns_for("drive" if live else "dry-run"),
             max_seconds=cfg.max_seconds,
             max_tokens=cfg.max_tokens,
-            frames_per_turn=cfg.frames_per_turn,
+            frames_per_turn=(1 if use_token_saver else cfg.frames_per_turn),
             app_response_timeout_s=cfg.app_response_timeout_s,
             coordinate_space=cfg.coordinate_space,
             language=cfg.stt_language,
             dry_run=not live,
             show_events=not args.quiet,
+            vision_last=use_vision_last,
+            max_elements_prompt=(70 if use_token_saver else None),
+            actionable_elements_only=use_token_saver,
+            replan_check=(False if use_token_saver else None),
+            fallback_token_saver=use_token_saver,
+            local_uia_verify_done=live,
         ),
     )
 
@@ -1115,7 +1125,35 @@ async def _run_async(args, cfg: Config) -> int:
         request = tasks.add(task_text, activate=True)
         brain.note_task_id = request.id
         out(f"task: {task_text}")
-        result = await brain.run(task_text)
+        skill_store = None
+        result = None
+        if live and use_skill_cache and getattr(cfg, "data_dir", ""):
+            try:
+                from .platforms import resolve_platform
+                from .server import skills as skills_srv
+                from .tasks.skills import SKILLS_FILE, SkillRecorder, SkillStore
+
+                skill_store = SkillStore(Path(cfg.data_dir).expanduser() / SKILLS_FILE)
+                plat = resolve_platform(None)
+                matched = skill_store.match(task_text, platform=plat, app="")
+                if matched is not None:
+                    skill, params = matched
+                    out(f"skill_cache: replaying compiled skill #{skill.id} ({len(skill.steps)} steps, 0 tokens)")
+                    result = await skills_srv.replay(brain, skill, params, skill_store)
+                if result is None:
+                    brain.skill_recorder = SkillRecorder(task_text, platform=plat, app="")
+            except Exception:
+                skill_store = None
+        if result is None:
+            result = await brain.run(task_text)
+        if result.status == "done" and skill_store is not None and brain.skill_recorder is not None:
+            try:
+                compiled = brain.skill_recorder.compile()
+                if compiled is not None:
+                    skill_store.save(compiled)
+                    out(f"skill_cache: compiled {len(compiled.steps)}-step skill for 0-token replay")
+            except Exception:
+                pass
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
         raise

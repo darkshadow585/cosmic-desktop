@@ -555,6 +555,41 @@ mod open_target {
             "settings" | "windows settings" | "system settings" => {
                 return Ok(TargetKind::AllowlistedUri("ms-settings:".to_string()));
             }
+            "mouse settings" | "mouse pointer" | "mouse pointer and touch" => {
+                return Ok(TargetKind::AllowlistedUri(
+                    "ms-settings:easeofaccess-mousepointer".to_string(),
+                ));
+            }
+            "display settings" => {
+                return Ok(TargetKind::AllowlistedUri("ms-settings:display".to_string()));
+            }
+            "sound settings" => {
+                return Ok(TargetKind::AllowlistedUri("ms-settings:sound".to_string()));
+            }
+            "bluetooth settings" => {
+                return Ok(TargetKind::AllowlistedUri("ms-settings:bluetooth".to_string()));
+            }
+            "wifi settings" | "network settings" => {
+                return Ok(TargetKind::AllowlistedUri("ms-settings:network-wifi".to_string()));
+            }
+            "personalization settings" | "theme settings" => {
+                return Ok(TargetKind::AllowlistedUri(
+                    "ms-settings:personalization".to_string(),
+                ));
+            }
+            "apps settings" | "installed apps" => {
+                return Ok(TargetKind::AllowlistedUri("ms-settings:appsfeatures".to_string()));
+            }
+            "microphone settings" | "privacy microphone" => {
+                return Ok(TargetKind::AllowlistedUri(
+                    "ms-settings:privacy-microphone".to_string(),
+                ));
+            }
+            "windows update" => {
+                return Ok(TargetKind::AllowlistedUri(
+                    "ms-settings:windowsupdate".to_string(),
+                ));
+            }
             "microsoft store" | "store" => {
                 return Ok(TargetKind::AllowlistedUri("ms-windows-store:".to_string()));
             }

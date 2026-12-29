@@ -51,6 +51,8 @@ def heal_step_against_screen(
 
 
 def _halted(session, brain) -> bool:
+    if session is None:
+        return brain.killswitch.stopped
     return session.guard_tripped() or session.stopping or brain.killswitch.stopped
 
 
@@ -60,15 +62,17 @@ def _stopped(session, brain) -> bool:
 
 async def replay(brain, skill: Skill, params: dict[str, str], store: SkillStore) -> RunResult | None:
     """Replay `skill` through SafetyGate. Return None to hand off to the planner."""
+    session = getattr(brain.executor, "s", None)
     with brain.acting():
         result = await _replay(brain, skill, params, store)
-    if _halted(brain.executor.s, brain) and (result is None or result.status != "stopped"):
+    if _halted(session, brain) and (result is None or result.status != "stopped"):
         return RunResult("stopped")
     return result
 
 
 async def _replay(brain, skill: Skill, params: dict[str, str], store: SkillStore) -> RunResult | None:
-    session = brain.executor.s
+    session = getattr(brain.executor, "s", None)
+    mode = getattr(session, "mode", "drive" if not brain.cfg.dry_run else "dry-run")
     brain.task = skill.raw_request
     if not await brain.ring.wait_first():
         return RunResult("error", error="No screen frame for this skill")
@@ -142,7 +146,7 @@ async def _replay(brain, skill: Skill, params: dict[str, str], store: SkillStore
                 if (
                     error == "stale_target"
                     or error.startswith(("stale_target:", "cdp_unavailable:", "cdp_not_found:"))
-                    or recoverable(error, session.mode)
+                    or recoverable(error, mode)
                 ):
                     return None
                 return RunResult("stopped", "skill action failed")

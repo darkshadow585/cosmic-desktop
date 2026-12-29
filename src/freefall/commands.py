@@ -372,6 +372,10 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
         if verb_raw in {"rightclick", "right_click"} or tail:
             return bad("press #N takes no options; use coordinates for right or multiple clicks")
         kind = "el_press"
+    elif verb == "double":
+        if tail:
+            return bad("double #N takes no options")
+        kind = "double"
     elif verb == "focus":
         if tail:
             return bad("focus #N takes no options")
@@ -394,6 +398,25 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
         return bad(f"no element #{n} in the table")
     if kind not in {"el_focus", "el_point"} and el.get("enabled") is False:
         return bad(f"element #{n} is disabled")
+    if kind == "double":
+        if not all(k in el for k in ("x", "y", "w", "h")):
+            return bad(f"element #{n} has no screen coordinates for double-click")
+        cx = int(el["x"]) + max(1, int(el["w"])) // 2
+        cy = int(el["y"]) + max(1, int(el["h"])) // 2
+        return Command(
+            "double",
+            {
+                "x": cx,
+                "y": cy,
+                "el": n,
+                "element": el,
+                "table": getattr(elements, "table", None),
+                "_pixel_coords": True,
+            },
+            f"double {cx} {cy}",
+            index,
+            source=raw,
+        )
     args: dict[str, Any] = {"el": n, "element": el, "table": getattr(elements, "table", None)}
     if kind == "el_point":
         args["label"] = label or element_name(el)[:MAX_LABEL_CHARS]
@@ -447,7 +470,7 @@ def parse_line(
             return None if verb_word[0].isupper() else bad("ink needs a shape: box, circle, arrow, line, pen, clear...")
         verb, rest = sub_verb, sub.group(2).strip()
 
-    if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
+    if verb == "focus" or (verb in {"press", "click", "double", "type", "point"} and rest.startswith("#")):
         return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
 
     if verb == "point" and re.match(_NUM, rest):
@@ -874,6 +897,8 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
     if cmd.verb in draw.ALL_DRAW_VERBS:
         return draw.to_frame(cmd, width, height)
     if cmd.verb not in COORD_VERBS:
+        return cmd
+    if cmd.args.get("_pixel_coords"):
         return cmd
     a = dict(cmd.args)
     for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):

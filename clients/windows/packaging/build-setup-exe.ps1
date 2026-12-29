@@ -142,14 +142,19 @@ print('ICON_OK')
 if ($LASTEXITCODE -ne 0) { throw "Failed to generate cosmic.ico" }
 
 if (-not $SkipCargoBuild) {
-  Write-Host "2/4 Building release Rust binaries (freefall-ui + freefall-windows)"
+  Write-Host "2/4 Building release Rust binaries (freefall-ui + freefall-windows, x86-64-v3 AVX2)"
   $PrevTarget = $env:CARGO_TARGET_DIR
+  $PrevRustFlags = $env:RUSTFLAGS
   try {
     $env:CARGO_TARGET_DIR = $CargoTargetDir
+    if ([string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+      $env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
+    }
     cargo build --release --manifest-path (Join-Path $Root "clients\windows\Cargo.toml") --bin freefall-ui --bin freefall-windows
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
   } finally {
     $env:CARGO_TARGET_DIR = $PrevTarget
+    $env:RUSTFLAGS = $PrevRustFlags
   }
 }
 

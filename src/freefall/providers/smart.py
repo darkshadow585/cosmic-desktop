@@ -63,6 +63,11 @@ def classify_task_complexity(task: str) -> str:
         return "fast"
     low = text.lower()
     if any(kw in low for kw in _DEEP_KEYWORDS):
+        # Factual lookup queries ("who designed Rust") should stay on fast.
+        if re.search(r"\bwho\b.*\bdesigned\b", low) and not any(
+            kw in low for kw in _DEEP_KEYWORDS if kw != "design"
+        ):
+            return "fast"
         return "deep"
     return "fast"
 
@@ -73,8 +78,8 @@ class SmartRouterProvider:
     def __init__(self, deep: Provider, fast: Provider, *, router: EdgeComputeRouter | None = None) -> None:
         self.deep = deep
         self.fast = fast
-        self._active: Provider = deep
-        self.mode: str = "deep"
+        self._active: Provider = fast
+        self.mode: str = "fast"
         self.router = router or EdgeComputeRouter(cooldown_s=180.0)
         self.router.lane("deep", is_local=False)
         self.router.lane("fast", is_local=False)

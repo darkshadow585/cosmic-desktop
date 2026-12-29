@@ -289,3 +289,106 @@ class WindowsBackend:
                 time.sleep(0.004)
             return
         raise ValueError(f"unknown event kind {e.kind}")
+
+    def paste_text(self, text: str) -> bool:
+        """Atomic Win32 clipboard paste (Ctrl+V) for multiline/long text.
+
+        Mirrors the Rust Windows client (`clients/windows/src/win/input.rs`) to avoid
+        Win11 Notepad WinUI3 RichEdit dropping/repeating KEYEVENTF_UNICODE events
+        under CPU load while cutting typing latency from ~750ms to ~20ms.
+        Returns False (falling back to SendInput char-by-char) if clipboard is unavailable.
+        """
+        if not text or not isinstance(self._user32, ctypes.WinDLL):
+            return False
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            user32 = self._user32
+            cf_unicode = 13
+            gmem_moveable = 0x0002
+
+            user32.OpenClipboard.argtypes = [wintypes.HWND]
+            user32.OpenClipboard.restype = wintypes.BOOL
+            user32.CloseClipboard.argtypes = []
+            user32.CloseClipboard.restype = wintypes.BOOL
+            user32.EmptyClipboard.argtypes = []
+            user32.EmptyClipboard.restype = wintypes.BOOL
+            user32.GetClipboardData.argtypes = [wintypes.UINT]
+            user32.GetClipboardData.restype = wintypes.HANDLE
+            user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+            user32.SetClipboardData.restype = wintypes.HANDLE
+
+            kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+            kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+            kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalLock.restype = ctypes.c_void_p
+            kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalUnlock.restype = wintypes.BOOL
+            kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+            def _set_clip(s: str) -> bool:
+                raw = s.encode("utf-16-le") + b"\x00\x00"
+                hmem = kernel32.GlobalAlloc(gmem_moveable, len(raw))
+                if not hmem:
+                    return False
+                ptr = kernel32.GlobalLock(hmem)
+                if not ptr:
+                    kernel32.GlobalFree(hmem)
+                    return False
+                try:
+                    ctypes.memmove(ptr, raw, len(raw))
+                finally:
+                    kernel32.GlobalUnlock(hmem)
+                if not user32.SetClipboardData(cf_unicode, hmem):
+                    kernel32.GlobalFree(hmem)
+                    return False
+                return True
+
+            opened = False
+            for _ in range(5):
+                if user32.OpenClipboard(None):
+                    opened = True
+                    break
+                time.sleep(0.01)
+            if not opened:
+                return False
+
+            prev_text: str | None = None
+            try:
+                h_prev = user32.GetClipboardData(cf_unicode)
+                if h_prev:
+                    p_prev = kernel32.GlobalLock(h_prev)
+                    if p_prev:
+                        try:
+                            prev_text = ctypes.wstring_at(p_prev)
+                        finally:
+                            kernel32.GlobalUnlock(h_prev)
+                crlf = text.replace("\r\n", "\n").replace("\n", "\r\n")
+                if not user32.EmptyClipboard() or not _set_clip(crlf):
+                    return False
+            finally:
+                user32.CloseClipboard()
+
+            # Send Ctrl+V via SendInput tagged with OUR_TAG
+            inputs = (
+                self._vk_inputs(VK_NAMES["control"], up=False)
+                + self._vk_inputs(VK_NAMES["v"], up=False)
+                + self._vk_inputs(VK_NAMES["v"], up=True)
+                + self._vk_inputs(VK_NAMES["control"], up=True)
+            )
+            self._dispatch(inputs)
+            time.sleep(0.045)
+
+            if prev_text is not None:
+                for _ in range(3):
+                    if user32.OpenClipboard(None):
+                        try:
+                            if user32.EmptyClipboard():
+                                _set_clip(prev_text)
+                        finally:
+                            user32.CloseClipboard()
+                        break
+                    time.sleep(0.01)
+            return True
+        except Exception:
+            return False

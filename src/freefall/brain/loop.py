@@ -263,6 +263,7 @@ class BrainConfig:
     hierarchical_planning: bool = True
     local_only: bool = False
     set_of_mark: bool = True
+    local_uia_verify_done: bool = False
 
 
 # macOS chords loginwindow handles even when posted to one app's process
@@ -473,6 +474,7 @@ class Brain:
         # The user's per-app notes (app_notes.AppNotes); None = none sent.
         self.app_notes = app_notes
         self.cdp = cdp
+        self.skill_recorder = None
         # Pointer lane for `point "..."` lines; None = not available here.
         self.pointer = pointer
         # Accessibility element tables from the client (elements.ElementStore);
@@ -1653,6 +1655,20 @@ class Brain:
         seq0 = getattr(self.ring, "seq", None)
         if refocus_error:
             res = ExecResult(cmd, error=refocus_error)
+        elif cmd.verb == "click_text" and getattr(self.executor, "s", None) is None:
+            from ..live.resolve import match_ax
+
+            label = str(cmd.args.get("label") or "")
+            els = list(self.table.elements.values()) if self.table and getattr(self.table, "elements", None) else []
+            found = match_ax(label, els, threshold=0.55) if (label and els) else None
+            if found is not None and frame is not None:
+                el, _score = found
+                cx = int(el["x"]) + max(1, int(el["w"])) // 2
+                cy = int(el["y"]) + max(1, int(el["h"])) // 2
+                click_cmd = Command("click", {"x": cx, "y": cy, "button": "left", "element": el}, cmd.raw)
+                res = await self.executor.execute(click_cmd, frame)
+            else:
+                res = ExecResult(cmd, error=f"stale_target: click_text {label!r} not found in UIA table")
         else:
             res = await self.executor.execute(
                 replace(cmd, args={**cmd.args, "ax_only": True})
@@ -1733,6 +1749,14 @@ class Brain:
             status += ", would ask user" if self.cfg.dry_run else ""
         self.confirmed.append(f"{cmd.as_written} ({status})")
         self._report(cmd, res.events, verdict, timing)
+        if (
+            res.error is None
+            and getattr(self, "skill_recorder", None) is not None
+            and getattr(self.executor, "s", None) is None
+            and verdict.action in ("allow", "confirm")
+            and (cmd.verb in MUTATING or cmd.verb in ("wait", "wait_for"))
+        ):
+            self.skill_recorder.record(cmd)
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
         if cmd.verb == "open" and res.error is None:
@@ -1750,7 +1774,8 @@ class Brain:
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)  # not on screen: its kept slot is free
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
-            self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
+            if not str(res.error).startswith("stale_target"):
+                self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
 
     def _stop_on_refused(self, cmd: Command, why: str) -> None:
@@ -2286,6 +2311,14 @@ class Brain:
             if plan_str:
                 hints.append(plan_str)
         if skip_vision:
+            if self.cfg.actionable_elements_only and table:
+                # Without a screenshot, keep readable static text elements (e.g. Calculator display,
+                # Settings status labels) while still skipping decorative images and saving JPEG tokens.
+                element_lines = table.lines(
+                    self.space,
+                    limit=self.cfg.max_elements_prompt or 150,
+                    actionable_only=False,
+                )
             hints.append(
                 'Vision-Last: screenshot omitted because structured UI elements are listed above. '
                 'Use press #N, type #N, click_text "Label", or wait_for "Label"; write see if you need a fresh screenshot.'
@@ -3060,6 +3093,61 @@ class Brain:
         self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
         return answers[0].probability
 
+    def _uia_local_verify_done(self, frame: Frame, summary: str) -> float | None:
+        """Ultra-fast (<1 ms, 0-token) local UIA completion check for unambiguous post-conditions.
+
+        Conservative by design: only short-circuits cloud `step_done` when at least one mutating
+        command ran, no hierarchical plan checkpoints remain unchecked, a fresh UIA table matches
+        this frame, and explicit literal post-condition target(s) from the task appear verbatim
+        in visible UIA elements. Otherwise returns None to fall through to the cloud decider.
+        """
+        if not self.cfg.local_uia_verify_done or not self._run_verbs:
+            return None
+        if self._plan_engine is not None and len(self._plan_engine.stages) >= 2:
+            if any(s.status != "done" for s in self._plan_engine.stages):
+                return None
+        table = self.table
+        if table is None or not getattr(table, "elements", None):
+            return None
+        if getattr(table, "frame_seq", None) != frame.seq:
+            return None
+        task = self.task or ""
+        # Extract explicit post-condition literal quotes (e.g. `once 'Status: Verified' is visible`,
+        # `named 'CosmicAuditTest'`, `open the 'Mouse pointer and touch' settings page`).
+        targets: list[str] = []
+        for pat in (
+            r"(?:once|until|verify|confirm|shows?)\s+['\"]([^'\"]{3,60})['\"]",
+            r"(?:named|called|folder|rename(?:d)?\s+to)\s+['\"]([^'\"]{3,60})['\"]",
+            r"open\s+the\s+['\"]([^'\"]{3,60})['\"]\s+(?:settings\s+)?page",
+        ):
+            for m in re.finditer(pat, task, re.I):
+                val = m.group(1).strip()
+                if val and val not in targets:
+                    targets.append(val)
+        if not targets:
+            return None
+        if re.search(r"\b(?:report|tell|state|what\s+is)\b", task, re.I) and len((summary or "").strip()) < 12:
+            return None
+        need_save = bool(re.search(r"\b(?:save|ctrl\+s)\b", task, re.I))
+        if need_save and "press" not in self._run_verbs:
+            return None
+        corpus_parts: list[str] = []
+        has_unsaved_star = False
+        for el in table.elements.values():
+            for k in ("title", "label", "name", "value"):
+                v = el.get(k)
+                if isinstance(v, str) and v.strip():
+                    s = v.strip()
+                    corpus_parts.append(s)
+                    if need_save and el.get("role") in ("window", "tab", "AXWindow", "AXTab") and s.startswith("*"):
+                        has_unsaved_star = True
+        if has_unsaved_star:
+            return None
+        corpus = "\n".join(corpus_parts).casefold()
+        if all(t.casefold() in corpus for t in targets):
+            return 0.96
+        return None
+
     async def _verify_done(self, summary: str) -> float | None:
         # The caller settled: the done turn may have acted, judge the frame that shows it.
         if why := self._app_check():
@@ -3075,6 +3163,15 @@ class Brain:
         frame = self.ring.newest()
         if frame is None:
             return None
+        if self.elements is not None and self.cfg.local_uia_verify_done:
+            fresh_tbl = await self.elements.wait_for(frame.seq, frame.width, frame.height, timeout=0.15)
+            if fresh_tbl is not None:
+                self.table = fresh_tbl
+        local_p = self._uia_local_verify_done(frame, summary)
+        if local_p is not None:
+            self.print(f"step_done p={local_p:.2f} (local-uia-verify, 0 ms)")
+            self._log("decision", backend="local-uia-verify", ms=0.2, answers=[{"name": "step_done", "probability": local_p}])
+            return local_p
         plan_ctx = ""
         if self._plan_engine is not None and len(self._plan_engine.stages) >= 2:
             pending = [s.title for s in self._plan_engine.stages if s.status != "done"]
@@ -3126,6 +3223,11 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        _primary = getattr(self.provider, "primary", self.provider)
+        _select = getattr(_primary, "select_for_task", None)
+        if callable(_select):
+            _chosen = _select(task)
+            self._log("smart_router", lane=_chosen, model=getattr(self.provider, "name", ""))
         self._decider_cooldown_until = 0.0
         self._decider_429_streak = 0
         self._reply_cut_streak = 0
