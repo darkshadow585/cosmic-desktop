@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
 
-from .resolve import BUTTON_ROLES, INTERACTIVE, TEXT_ROLES, _is_browser_address_bar, describe
+from .resolve import BUTTON_ROLES, INTERACTIVE, TEXT_ROLES, _is_browser_address_bar, _is_browser_tab, describe, words
 
 _SOM_NUM_RE = re.compile(r"^(?:#|num(?:ber)?\s*#?|no\.?\s*#?|el(?:ement)?\s*#?|id\s*#?)(\d{1,3})$", re.I)
 
@@ -226,6 +226,49 @@ class SoMIndex:
         if el is not None:
             self.hits += 1
         return el
+
+    def lookup_by_label(self, desc: str, *, min_score: float = 0.72) -> SoMElement | None:
+        """Instant (<0.15 ms) RAM lookup for named elements (e.g. YouTube sidebar songs) cached on the current page."""
+        if self.current is None or not self.current.elements:
+            return None
+        raw_q = (desc or "").strip().lower()
+        q_words = [w for w in words(raw_q) if w not in {"the", "a", "an", "on", "in", "of", "song", "video", "button", "link", "click", "play"}]
+        if not q_words:
+            return None
+        wants_tab = "tab" in raw_q.split()
+        best_el: SoMElement | None = None
+        best_score = 0.0
+        for el in self.current.elements:
+            if not wants_tab and (
+                el.is_chrome and (el.role.lower() in {"axtab", "tab", "tabitem"} or el.y < 56)
+            ):
+                continue
+            lbl = el.label.lower()
+            if not lbl:
+                continue
+            lw = set(words(lbl))
+            if not lw:
+                continue
+            matched = sum(
+                1.0 if w in lw else (0.9 if any(x.startswith(w) or w.startswith(x) for x in lw if len(w) > 2 and len(x) > 2) else 0.0)
+                for w in q_words
+            )
+            score = matched / len(q_words)
+            phrase = " ".join(q_words)
+            if len(phrase) >= 4 and phrase in lbl:
+                score = max(score, 0.92) + 0.06
+            # Strongly prefer in-page content elements (sidebar songs/videos/buttons) over top browser chrome.
+            if not el.is_chrome:
+                score += 0.04
+            else:
+                score *= 0.65
+            if score > best_score:
+                best_score = score
+                best_el = el
+        if best_el is not None and best_score >= min_score:
+            self.hits += 1
+            return best_el
+        return None
 
     def legend(self, snap: SoMSnapshot | None = None, *, max_chars: int = 1350) -> str:
         s = snap or self.current

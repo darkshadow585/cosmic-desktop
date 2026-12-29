@@ -40,16 +40,17 @@ from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 from .som import SoMIndex, SoMSnapshot, parse_som_number
 
-LIVE_TEXT_PROMPT = f"""You are Cosmic, an ultra-fast live voice-to-text PC operator on {"Windows" if sys.platform == "win32" else "macOS"}.
-You hear the user via streaming STT and reply in concise TEXT ONLY (1 short sentence in the user's language: Hindi, Hinglish, or English).
+LIVE_TEXT_PROMPT = f"""You are Cosmic, an ultra-fast, intelligent live voice-to-text PC operator on {"Windows" if sys.platform == "win32" else "macOS"}.
+You hear the user via streaming Hindi/Hinglish/English STT and reply in concise TEXT ONLY (1 short sentence in the user's language).
 CRITICAL RULES:
+- SMART ASR INTENT UNDERSTANDING: Live speech transcripts often contain phonetic Hindi/Hinglish typos — e.g. "DJ" / "डीजे" at the end of a request means polite "दीजिए / dijiye" (NOT DJ music!), "locks" = "logs", "arjit/ajith" = "Arijit", "page" = "play". ALWAYS infer what the user genuinely meant from context + the current screen; NEVER literally search an obvious ASR mishearing like "DJ".
 - For pure questions, greetings, or conversation (no PC/browser action requested), answer directly in 1 short sentence with NO tool call.
 - For ANY PC/browser action request (open, click, play, search, type, scroll, save, create, close), IMMEDIATELY call act([...]) or task(op="delegate", text=...) with ZERO filler text!
 - NEVER write "clicking...", "starting process...", "क्लिक कर रहा हूँ", or claim an action happened unless act(...) actually ran and returned ok=true!
-- Prefer numbered pills click @#N on the screen frame or @"short visible title" (never raw pixels).
-- YouTube/Google search: use ONE quoted URL open "https://www.youtube.com/results?search_query=..." unless YouTube is ALREADY open in front. Never repeat an open "..." that already succeeded in this turn. When YouTube already shows results and the user asks to play a displayed song/video, immediately call act(["click @#N"]) or act(["click @\"<visible title>\""]).
+- SINGLE-TAB HYGIENE (CRITICAL): Check [Active window] and the screen FIRST. If YouTube (or the target site) is ALREADY open in front, NEVER call open "https://www.youtube.com/..." (do NOT spawn extra duplicate tabs!). Instead, click the cached in-page Search input in ONE batch: act(["click @#N", "press ctrl+a", "type \\"clean query\\"", "press enter"]). ONLY use open "https://www.youtube.com/results?search_query=..." when YouTube is NOT already open.
+- CACHED NUMBERED CLICKING (<0.1 ms): Always prefer click @#N from [SoM #1..#N cached] (including sidebar recommended songs/videos) or click @"short visible title" (never raw pixels). Never click Shorts or top browser tabs unless explicitly asked.
 - Notepad writing: pass open "Notepad" + type "full text" in one act([...]) call. Excel: task(op="create_sheet", text="Title\\nCol1,Col2\\nVal1,Val2").
-- After act(...) returns, trust ok=true and inspect `active_window` and `elements` (#1..#N). If the goal is not finished yet, immediately call act(...) for the next step. Once verified complete, reply with 1 short honest confirmation line."""
+- After act(...) returns, trust ok=true and inspect `active_window` and `elements` (#1..#N). If the goal is not finished yet, immediately call act(...) for the next step. Once verified complete, stop clicking and reply with 1 short honest confirmation line."""
 
 LIVE_PROMPT = f"""You are Freefall, a smart live voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
@@ -588,6 +589,8 @@ class LiveAgent:
                             meta=dict(send.meta, som_count=len(som_snap.elements)),
                             thumb_luma=getattr(send, "thumb_luma", None),
                         )
+                        if not note:
+                            note = self.som.legend(som_snap, max_chars=1350)
                     except Exception:
                         pass
             if await self.backend.send_frame(send, note):
@@ -801,6 +804,10 @@ class LiveAgent:
             # search or homepage tab opens instead of homepage + cut-off partial + final tab!
             if target.domain in ("youtube.com", "google.com"):
                 return
+        # Never open a duplicate browser tab via prewarm when that exact website (e.g. YouTube)
+        # is ALREADY open in the foreground window — let the smart model search inside the same tab!
+        if target.kind == "url" and target.domain and any(target.domain in u for u in active_urls):
+            return
         # Never open multiple tabs for the same domain within the same spoken utterance.
         if target.domain and target.domain in self._utterance_prewarmed_domains:
             return
@@ -1047,6 +1054,7 @@ class LiveAgent:
             ax_timeout=(0.45 if navigated else 0.30),
         )
         send = fresh
+        som_note = ""
         if som_snap is not None and som_snap.elements and getattr(self, "som", None) is not None:
             with suppress(Exception):
                 tagged = self.som.annotate_jpeg(fresh.jpeg, som_snap)
@@ -1059,12 +1067,13 @@ class LiveAgent:
                     meta=dict(fresh.meta, som_count=len(som_snap.elements), post_act_sync=True),
                     thumb_luma=getattr(fresh, "thumb_luma", None),
                 )
+                som_note = self.som.legend(som_snap, max_chars=1350)
         with suppress(Exception):
             async with asyncio.timeout(0.35):
                 try:
-                    sent = await backend.send_frame(send, "", wait=True)
+                    sent = await backend.send_frame(send, som_note, wait=True)
                 except TypeError:
-                    sent = await backend.send_frame(send, "")
+                    sent = await backend.send_frame(send, som_note)
                 if sent:
                     self.metrics.frames_sent += 1
                     self._last_pushed_frame_seq = max(getattr(self, "_last_pushed_frame_seq", 0), fresh.seq)
@@ -1085,9 +1094,11 @@ class LiveAgent:
                 num = None
         elif desc:
             num = parse_som_number(desc)
-        if num is None:
-            return None
-        el = som.lookup(num)
+        el = None
+        if num is not None:
+            el = som.lookup(num)
+        elif desc and hasattr(som, "lookup_by_label"):
+            el = som.lookup_by_label(desc)
         if el is None:
             return None
         return Found(
@@ -1122,15 +1133,21 @@ class LiveAgent:
         return resolved, err
 
     async def _resolve_line_with_hits(self, line: str) -> tuple[str | None, str | None, list[Found]]:
-        """Replace @"target" / @#N / @tN with coordinates, also returning every resolved Found target."""
-        m_verb = _VERB.match(line)
+        """Replace @"target" / @#N / #N / @tN with coordinates, also returning every resolved Found target."""
+        # Normalize common model shorthand: bare `control+a`/`ctrl+a`/`backspace`/`enter` -> `press ...`,
+        # and `click #14` -> `click @#14` so SoM cache hits cleanly without a syntax rejection.
+        raw_line = (line or "").strip()
+        if re.match(r"^(?:(?:ctrl|control|alt|shift|cmd|win)\+[a-z0-9]+|enter|return|backspace|tab|escape|esc)$", raw_line, re.I):
+            raw_line = "press " + re.sub(r"\bcontrol\b", "ctrl", raw_line, flags=re.I)
+        raw_line = re.sub(r"^(\s*(?:click|double|move|point)\s+)#(\d{1,3})\b", r"\1@#\2", raw_line, flags=re.I)
+        m_verb = _VERB.match(raw_line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
-        resolved = line
+        resolved = raw_line
         hits: list[Found] = []
         if verb in REF_VERBS and REF.search(resolved):
             parts: list[str] = []
             pos = 0
-            target_at = len(line) - len(line[m_verb.end() :].lstrip())
+            target_at = len(raw_line) - len(raw_line[m_verb.end() :].lstrip())
             for m in REF.finditer(resolved):
                 if verb == "point" and m.start() != target_at:
                     continue
@@ -1180,10 +1197,12 @@ class LiveAgent:
         return resolved, None, hits
 
     def _format_compact_uia(self) -> str:
-        """Compact numbered Set-of-Mark legend (or fallback UIA table) for instant @#N clicking."""
+        """Compact active window + numbered Set-of-Mark legend for instant @#N clicking & single-tab hygiene."""
+        win = self._window_title()
+        prefix = f"[Active window: {win}]\n" if win else ""
         som = getattr(self, "som", None)
         if som is not None and som.current is not None and som.current.elements:
-            return som.legend(som.current, max_chars=950)
+            return prefix + som.legend(som.current, max_chars=1150)
         els = getattr(self.s, "elements", None)
         table = getattr(els, "latest", None) if els is not None else None
         raw_els = getattr(table, "elements", None) if table is not None else None
@@ -1213,15 +1232,22 @@ class LiveAgent:
         backend = getattr(self, "backend", None)
         if backend is None:
             return
+        ctx = self._format_compact_uia()
+        if not ctx or ctx == getattr(self, "_last_uia_digest", ""):
+            return
+        # Silent context-cache backends (e.g. GeminiTranscribeTextBackend) take instant memory updates
+        # with ZERO extra API calls and ZERO interruption risk.
+        if callable(getattr(backend, "send_context", None)):
+            self._last_uia_digest = ctx
+            with suppress(Exception):
+                await backend.send_context(ctx[:1350])
+            return
         now = self.s.clock.now()
         # Never push a separate clientContent user turn right after an action or while speaking:
         # doing so interrupts Gemini Live mid-reply (`live_interrupted`) and triggers duplicate clicks.
         if self.last_act_t is not None and isinstance(now, (int, float)) and now - self.last_act_t < 3.0:
             return
         if now - getattr(self, "_last_uia_push_t", 0.0) < 3.0:
-            return
-        ctx = self._format_compact_uia()
-        if not ctx or ctx == getattr(self, "_last_uia_digest", ""):
             return
         self._last_uia_digest = ctx
         self._last_uia_push_t = now

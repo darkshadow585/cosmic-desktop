@@ -234,6 +234,13 @@ pub(crate) fn glide_curve_point(sx: f64, sy: f64, tx: f64, ty: f64, u: f64) -> (
     (x, y)
 }
 
+fn spin_wait_us(us: u64) {
+    let target = std::time::Instant::now() + Duration::from_micros(us);
+    while std::time::Instant::now() < target {
+        std::hint::spin_loop();
+    }
+}
+
 fn smooth_glide_first_move(events: &[PlannedEvent], screen: keys::VirtualScreen) {
     let Some((tx, ty)) = events.iter().find_map(|e| match e {
         PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
@@ -248,11 +255,12 @@ fn smooth_glide_first_move(events: &[PlannedEvent], screen: keys::VirtualScreen)
     let sx = cur.x as f64;
     let sy = cur.y as f64;
     let dist = ((tx - sx).powi(2) + (ty - sy).powi(2)).sqrt();
-    if dist <= 12.0 {
+    if dist <= 16.0 {
         return;
     }
     let before = monitor::user_input_count();
-    let steps = ((dist / 130.0).round() as usize).clamp(5, 9);
+    // Ultra-snappy 3-5 step ease-out glide (~9-11 ms total instead of 125+ ms OS sleep ticks).
+    let steps = ((dist / 240.0).round() as usize).clamp(3, 5);
     for i in 1..steps {
         if monitor::user_input_count() != before {
             return;
@@ -262,7 +270,7 @@ fn smooth_glide_first_move(events: &[PlannedEvent], screen: keys::VirtualScreen)
         if let Ok(recs) = keys::records(&[PlannedEvent::MouseMove { x: nx, y: ny }], screen) {
             let _ = send(&recs);
         }
-        std::thread::sleep(Duration::from_millis(2));
+        spin_wait_us(2_200);
     }
 }
 
@@ -291,7 +299,7 @@ fn extract_long_typing_text(events: &[PlannedEvent]) -> Option<String> {
             _ => return None,
         }
     }
-    if saw_unicode && (out.chars().count() >= 48 || out.contains('\n')) {
+    if saw_unicode && (out.chars().count() >= 12 || out.contains('\n')) {
         Some(out)
     } else {
         None
@@ -374,7 +382,7 @@ fn try_clipboard_paste(text: &str) -> bool {
         Record::Key { vk: VK_LCONTROL, scan: 0x1D, flags: keys::KEYEVENTF_KEYUP },
     ];
     let sent = send(&paste);
-    std::thread::sleep(Duration::from_millis(35));
+    std::thread::sleep(Duration::from_millis(18));
     if let Some(prev) = saved {
         unsafe {
             if OpenClipboard(None).is_ok() {

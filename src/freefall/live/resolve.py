@@ -554,7 +554,7 @@ class Resolver:
                     )
             if self.fallback_grounder is not None:
                 try:
-                    async with asyncio.timeout(15):
+                    async with asyncio.timeout(6.0):
                         pt = await self.fallback_grounder.locate(target, frame)
                 except Exception:
                     pt = None

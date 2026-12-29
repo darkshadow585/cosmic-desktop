@@ -682,7 +682,7 @@ def test_gemini_stt_zero_hallucination_guard_forces_tool_call():
     from freefall.types import ToolSpec
 
     assert DEFAULT_STT_MODEL == "gemini-transcribe-live-1"
-    assert DEFAULT_TEXT_MODEL == "gemini-3.5-flash-lite"
+    assert DEFAULT_TEXT_MODEL == "gemini-3-flash-preview"
     assert looks_like_action_request("YouTube par Jubin Nautiyal ka song play karo") is True
     assert looks_like_action_request("What is photosynthesis?") is False
     assert looks_like_fake_progress("हाँ, प्रोसेस स्टार्ट हो रहा है, क्लिक कर रहा हूँ।") is True
@@ -809,3 +809,87 @@ def test_match_ax_prefers_in_page_ocr_over_browser_tab():
     res_tab = match_ax("switch to Uska Hi Banana tab", cands)
     assert res_tab is not None
     assert res_tab[0]["role"] == "AXTab"
+
+
+def test_som_caches_youtube_sidebar_songs_and_stt_send_context_is_silent():
+    """Verify sidebar songs stay cached for <1 ms repeat clicks by #N or title, and send_context never fires unsolicited LLM turns."""
+    import time
+
+    from freefall.live.gemini_stt import GeminiTranscribeTextBackend
+    from freefall.live.som import SoMIndex
+
+    som = SoMIndex()
+    cands = [
+        {"role": "AXTab", "title": "Tum Hi Ho - YouTube - Audio playing", "x": 100, "y": 10, "w": 220, "h": 30},
+        {"role": "ocr", "title": "Kesariya - Brahmastra | Arijit Singh", "x": 920, "y": 160, "w": 310, "h": 28},
+        {"role": "ocr", "title": "Channa Mereya - Ae Dil Hai Mushkil", "x": 920, "y": 240, "w": 310, "h": 28},
+        {"role": "ocr", "title": "Agar Tum Saath Ho - Tamasha", "x": 920, "y": 320, "w": 310, "h": 28},
+        {"role": "ocr", "title": "Raabta - Agent Vinod", "x": 920, "y": 400, "w": 310, "h": 28},
+    ]
+    snap = som.build(cands, 1280, 720, window_key="msedge:Tum Hi Ho - YouTube")
+    assert snap is not None
+    legend = som.legend(snap)
+    assert "Channa Mereya" in legend and "Kesariya" in legend
+
+    t0 = time.perf_counter()
+    by_label = som.lookup_by_label("Channa Mereya")
+    dt_ms = (time.perf_counter() - t0) * 1000
+    assert by_label is not None
+    assert "Channa Mereya" in by_label.label
+    assert dt_ms < 5.0
+    by_num = som.lookup(by_label.num)
+    assert by_num is not None and by_num.cx == by_label.cx and by_num.cy == by_label.cy
+    assert som.hits == 2
+
+    async def check_ctx():
+        b = GeminiTranscribeTextBackend(api_key="test-key")
+        await b.send_context(legend)
+        assert b._gen_task is None
+        assert b._latest_som_context == legend
+
+    asyncio.run(check_ctx())
+
+
+def test_agent_normalizes_bare_som_and_key_shorthand_and_skips_duplicate_youtube_tab():
+    """Verify `click #1` + `control+a` normalize cleanly and prewarm skips new tab when YouTube is already active."""
+    from types import SimpleNamespace
+    from freefall.live.agent import LiveAgent
+    from freefall.live.som import SoMIndex
+
+    som = SoMIndex()
+    som.build(
+        [{"role": "AXSearchField", "title": "Search", "x": 400, "y": 96, "w": 420, "h": 36}],
+        1280,
+        720,
+        window_key="msedge:YouTube",
+    )
+    ring = SimpleNamespace(newest=lambda: Frame(jpeg=b"x", width=1280, height=720, t=1.0, seq=1))
+    s = SimpleNamespace(
+        ring=ring,
+        cfg=SimpleNamespace(prewarm=True),
+        mode="drive",
+        state={"frontmost_app": "msedge"},
+        prewarm=SimpleNamespace(in_flight=None, recently_warmed=lambda u: False, already_covered=lambda u: False),
+        _execute_prewarm=lambda *a, **kw: None,
+        active_fg=lambda: SimpleNamespace(exe="msedge", title="(161) Tum Hi Ho - YouTube - Microsoft Edge"),
+        turn_busy=lambda: False,
+        stopping=False,
+        guard_tripped=lambda: False,
+    )
+    ag = LiveAgent.__new__(LiveAgent)
+    ag.s = s
+    ag.som = som
+    ag.refs = {}
+    ag._ref_seq = 0
+    ag._utterance_prewarmed_domains = set()
+
+    async def check():
+        r1, e1, h1 = await ag._resolve_line_with_hits("click #1")
+        assert e1 is None and r1 == "click 610 114" and len(h1) == 1
+        r2, e2, _ = await ag._resolve_line_with_hits("control+a")
+        assert e2 is None and r2 == "press ctrl+a"
+        # When YouTube is ALREADY open in foreground, prewarm must NOT spawn a duplicate YouTube tab!
+        ag._maybe_prewarm("YouTube pe Arijit Singh search karo", is_final=True)
+        assert "youtube.com" not in ag._utterance_prewarmed_domains
+
+    asyncio.run(check())

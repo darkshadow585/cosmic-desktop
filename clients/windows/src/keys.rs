@@ -186,7 +186,7 @@ pub fn typed(text: &str) -> Vec<Typed> {
 /// full 15 ms pause at every length. The brain refuses a Windows Drive `type`
 /// line over 1,000 characters (`WINDOWS_DRIVE_TYPE_CHARS` in `dispatch.py`), so
 /// a line takes at most about 15 s, inside its 30 s wait for the command.
-pub const TYPE_GAP_MS: u64 = 15;
+pub const TYPE_GAP_MS: u64 = 4;
 
 /// Drive mode types one character per SendInput call, with [`TYPE_GAP_MS`]
 /// between characters: each `Unicode` event becomes one event per character

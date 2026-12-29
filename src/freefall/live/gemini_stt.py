@@ -25,7 +25,8 @@ from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
 
 DEFAULT_STT_MODEL = "gemini-transcribe-live-1"
-DEFAULT_TEXT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_TEXT_MODEL = "gemini-3-flash-preview"
+FALLBACK_TEXT_MODEL = "gemini-3.5-flash-lite"
 MAX_HISTORY_MESSAGES = 12
 WAKE_FOLLOWUP_S = 6.0
 
@@ -181,6 +182,7 @@ class GeminiTranscribeTextBackend:
         self._pending_tool_names: dict[str, str] = {}
         self._last_user_utterance: str = ""
         self._tool_ran_this_turn: bool = False
+        self._latest_som_context: str = ""
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
         self._system = system
@@ -221,8 +223,16 @@ class GeminiTranscribeTextBackend:
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
         self._latest_frame = frame
         self._frame_dirty = True
+        if note and note.strip():
+            self._latest_som_context = note.strip()[:1400]
         self.frames_sent += 1
         return True
+
+    async def send_context(self, text: str) -> None:
+        """Silently update the cached [SoM #1..#N] page legend without triggering an unsolicited LLM turn."""
+        cleaned = (text or "").strip()
+        if cleaned:
+            self._latest_som_context = cleaned[:1400]
 
     async def send_text(self, text: str) -> None:
         text = (text or "").strip()
@@ -294,6 +304,8 @@ class GeminiTranscribeTextBackend:
             parts: list[dict[str, Any]] = [fr_part]
             if img_part is not None:
                 parts.append(img_part)
+            if self._latest_som_context:
+                parts.append({"text": self._latest_som_context})
             self._append_history({"role": "user", "parts": parts})
         elif (
             len(self._history) >= 2
@@ -353,7 +365,10 @@ class GeminiTranscribeTextBackend:
             b64 = base64.b64encode(self._latest_frame.jpeg).decode("ascii")
             parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
             self._frame_dirty = False
-        parts.append({"text": user_text})
+        if self._latest_som_context:
+            parts.append({"text": f"{self._latest_som_context}\nUser: {user_text}"})
+        else:
+            parts.append({"text": user_text})
         self._last_user_utterance = user_text
         self._tool_ran_this_turn = False
         self._append_history({"role": "user", "parts": parts})
@@ -450,12 +465,19 @@ class GeminiTranscribeTextBackend:
                 out_txt = int(meta.get("responseTokenCount") or 0)
                 await self._events.put(LiveEvent("usage", usage=Usage(in_audio=in_aud, out_text=out_txt)))
 
-    async def _generate_sse(self, *, force_tool: bool = False, _retry_503: bool = False) -> None:
+    async def _generate_sse(
+        self,
+        *,
+        force_tool: bool = False,
+        _retry_503: bool = False,
+        _model_override: str | None = None,
+    ) -> None:
         self._sanitize_history()
         if not self._history:
             await self._events.put(LiveEvent("turn_complete"))
             return
-        url = f"{self.base_url}/models/{self.text_model}:streamGenerateContent?alt=sse"
+        active_model = _model_override or self.text_model
+        url = f"{self.base_url}/models/{active_model}:streamGenerateContent?alt=sse"
         has_img = any(
             isinstance(p, dict) and "inlineData" in p
             for item in self._history
@@ -496,9 +518,11 @@ class GeminiTranscribeTextBackend:
             async with cli.stream("POST", url, headers={"x-goog-api-key": self._key}, json=body) as resp:
                 if resp.status_code >= 400:
                     err = _safe_error_text(await resp.aread(), 200)
-                    if resp.status_code in (502, 503, 504) and not _retry_503:
-                        await asyncio.sleep(0.35)
-                        await self._generate_sse(force_tool=force_tool, _retry_503=True)
+                    if resp.status_code in (429, 502, 503, 504) and not _retry_503:
+                        # On high-demand / quota spike, fall back cleanly to gemini-3.5-flash-lite.
+                        fb = FALLBACK_TEXT_MODEL if active_model != FALLBACK_TEXT_MODEL else active_model
+                        await asyncio.sleep(0.25)
+                        await self._generate_sse(force_tool=force_tool, _retry_503=True, _model_override=fb)
                         return
                     await self._events.put(LiveEvent("error", text=f"text LLM HTTP {resp.status_code}: {err}"))
                     await self._events.put(LiveEvent("turn_complete"))
