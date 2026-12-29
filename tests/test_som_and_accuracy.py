@@ -581,3 +581,87 @@ def test_compact_prompt_shrinks_by_over_75_percent_and_keeps_safety_and_conditio
     )
     assert "Old stale task" not in ctx_c
     assert "Held modifiers" not in ctx_c
+
+
+def test_live_youtube_prewarm_never_opens_triple_tabs_or_garbage_opening_search():
+    """Regression for s_9d9c8ae0 / s_aed7b8b9: partial 'YouTube kholo Arijit...' must open ONE exact tab,
+    never 'youtube.com' + 'search_query=Arijit' + 'search_query=Arijit+Singh', and never 'google.com/search?q=Opening'."""
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock
+
+    from freefall.commands import Command
+    from freefall.live.base import LiveEvent
+    from freefall.prewarm import PreWarmState, extract_prewarm_target, extract_search_target
+
+    # 1. Filler word "Opening" must NEVER trigger a Stage-2 Google search!
+    assert extract_search_target("Google search opening") is None
+
+    # 2. Stage-2 Arijit Singh search covers duplicate Arijit Singh song search!
+    pw = PreWarmState()
+    t2 = extract_prewarm_target("YouTube kholo Arijit Singh ka song search karo")
+    assert t2 is not None and t2.stage == 2 and "Arijit+Singh" in t2.target
+    pw.mark(t2, cmd=Command("open", {"text": t2.target}, f'open "{t2.target}"'))
+    assert pw.already_covered("https://www.youtube.com/results?search_query=Arijit+Singh+song") is True
+    assert pw.already_covered("https://www.youtube.com/results?search_query=Arijit+Singh") is True
+
+    # 3. LiveAgent streaming partials must NOT fire 2 tabs mid-sentence ("Arijit" cutoff), only 1 final tab!
+    async def run():
+        pw2 = PreWarmState()
+        opened: list[str] = []
+
+        @contextmanager
+        def _live_turn():
+            yield True
+
+        async def _fake_pw(target, *, source: str, brain=None):
+            opened.append(target.target)
+            cmd = Command("open", {"text": target.target}, f'open "{target.target}"')
+            pw2.mark(target, cmd=cmd)
+            return cmd
+
+        win_title = "Desktop"
+        sess = SimpleNamespace(
+            cfg=SimpleNamespace(prewarm=True, data_dir=None),
+            mode="drive",
+            prewarm=pw2,
+            turn_busy=lambda: False,
+            stopping=False,
+            guard_tripped=lambda: False,
+            state={},
+            active_fg=lambda: SimpleNamespace(exe="msedge.exe", title=win_title),
+            clock=SimpleNamespace(now=lambda: 13.5),
+            ring=SimpleNamespace(newest=lambda: None),
+            emit=AsyncMock(),
+            live_turn=_live_turn,
+            live_act=AsyncMock(return_value=["open (ok)"]),
+            _execute_prewarm=_fake_pw,
+        )
+        ag = LiveAgent(sess, SimpleNamespace(name="gemini-webrtc:gemini-live-duplex-1", model="gemini-live-duplex-1", handles_audio_directly=True), SimpleNamespace(stats={}), SimpleNamespace())
+
+        # Partial 1: "YouTube kholo Arijit" -> must NOT fire partial Stage-2 "Arijit"!
+        await ag._on_event(LiveEvent("transcript_in", text="YouTube kholo Arijit", final=False))
+        await asyncio.sleep(0.02)
+        assert opened == [], f"partial fired premature tab(s): {opened}"
+
+        # Final: full sentence -> fires ONE clean Stage-2 search URL!
+        await ag._on_event(LiveEvent("transcript_in", text="YouTube kholo Arijit Singh ka song search karo", final=True))
+        await asyncio.sleep(0.02)
+        assert len(opened) == 1 and "Arijit+Singh" in opened[0]
+        # WebRTC last_voice_t MUST be updated so frame_gap() never freezes at 6.0s!
+        assert ag.last_voice_t == 13.5
+
+        # Subsequent model tool_act for the same search is deduplicated (0 extra tabs!)
+        res = await ag.tool_act(['open "https://www.youtube.com/results?search_query=Arijit+Singh+song"'])
+        assert res["ok"] is True
+        assert sess.live_act.await_count == 0
+        assert "already pre-warmed" in res["done"][0]
+
+        # Even AFTER prewarm TTL expires, when YouTube is ALREADY active in foreground window, bare open YouTube is suppressed!
+        pw2.completed.clear()
+        win_title = "(159) Arijit Singh - YouTube - Microsoft Edge"
+        res2 = await ag.tool_act(['open "https://www.youtube.com"'])
+        assert res2["ok"] is True
+        assert sess.live_act.await_count == 0
+        assert "already open in front" in res2["done"][0]
+
+    asyncio.run(run())

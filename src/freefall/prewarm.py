@@ -577,9 +577,28 @@ _GENERIC_QUERIES = frozenset(
         "type",
         "write",
         "open",
+        "opening",
         "close",
         "back",
         "next",
+        "searching",
+        "playing",
+        "loading",
+        "clicking",
+        "typing",
+        "scrolling",
+        "watching",
+        "listening",
+        "showing",
+        "running",
+        "starting",
+        "going",
+        "coming",
+        "getting",
+        "looking",
+        "checking",
+        "finding",
+        "working",
         "cosmic",
         "button",
         "link",
@@ -819,7 +838,7 @@ class PreWarmState:
     last_label: str = ""
     last_at: float = 0.0
     last_cmd: Any = None
-    ttl_s: float = 10.0
+    ttl_s: float = 25.0
     in_flight: asyncio.Task | None = None
     completed: list[tuple[PreWarmTarget, Any, float]] = field(default_factory=list)
 
@@ -858,7 +877,7 @@ class PreWarmState:
             if want_domain and tgt.domain and tgt.domain.lower() == want_domain:
                 return True
             if tgt.domain and tgt.domain.lower() in raw:
-                from urllib.parse import urlsplit
+                from urllib.parse import parse_qs, urlsplit
 
                 r_parts = urlsplit(raw if "://" in raw else f"https://{raw}")
                 t_parts = urlsplit(tgt.target.lower())
@@ -866,6 +885,17 @@ class PreWarmState:
                 t_path = (t_parts.path or "").strip("/")
                 # A bare homepage pre-warm (e.g. youtube.com) must NEVER swallow a deeper search/watch URL.
                 if (r_path and r_path != t_path) or (r_parts.query and r_parts.query != t_parts.query):
+                    # However, if a Stage-2 search URL for the same normalized query already opened,
+                    # don't open a duplicate tab just because the model appended "+song" or "%20".
+                    if tgt.stage >= 2 and r_path == t_path and r_parts.query and t_parts.query:
+                        r_qs = parse_qs(r_parts.query)
+                        t_qs = parse_qs(t_parts.query)
+                        rq = " ".join((r_qs.get("search_query") or r_qs.get("q") or [""])[0].split()).lower()
+                        tq = " ".join((t_qs.get("search_query") or t_qs.get("q") or [""])[0].split()).lower()
+                        rq_norm = _TRIM_MEDIA_TAIL.sub("", rq).strip() or rq
+                        tq_norm = _TRIM_MEDIA_TAIL.sub("", tq).strip() or tq
+                        if rq_norm and tq_norm and (rq_norm == tq_norm or rq_norm in tq_norm or tq_norm in rq_norm):
+                            return True
                     continue
                 return True
         return False

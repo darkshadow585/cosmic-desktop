@@ -33,7 +33,7 @@ from ..audio.utterance import clean_transcript, is_stop
 from ..fusion import fuse_audio_visual_context, has_deictic_reference
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
-from ..prewarm import extract_prewarm_target
+from ..prewarm import _SEARCH_CUE as _PREWARM_SEARCH_CUE, extract_prewarm_target
 from ..types import Frame, ToolSpec
 from ..user_profile import UserProfile
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
@@ -60,7 +60,7 @@ Tools:
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   To open Notepad with a NEW story/note/draft FAST (instant, zero typing delay, never overwriting existing text): ALWAYS pass open "Notepad" followed by type "full text" in the same act([...]) call — Freefall creates a brand-new file natively and launches Notepad immediately. When act returns "fast-path: wrote ... Notepad", the file is already written and opened.
   To create an Excel spreadsheet/report/table FAST (instant <25 ms, zero Office Activation Wizard popups): call task(op="create_sheet", text="Title\\nCol1,Col2\\nVal1,Val2") — Freefall writes a real formatted .xlsx file in Documents\\CosmicSheets and opens it immediately.
-  Fast Web Search (NEVER type into the wrong search bar): When asked to search on YouTube or Google, open the direct search URL in one step — e.g. open "https://www.youtube.com/results?search_query=mix+song" or open "https://www.google.com/search?q=..." — instead of clicking browser bars. When already on YouTube/a site, click its numbered in-page Search input (@#N), NEVER Chrome's "Address and search bar".
+  Fast Web Search (NEVER type into the wrong search bar): When asked to search on YouTube or Google, open the direct search URL in one step — e.g. open "https://www.youtube.com/results?search_query=mix+song" or open "https://www.google.com/search?q=..." — instead of clicking browser bars. When already on YouTube/a site, click its numbered in-page Search input (@#N), NEVER Chrome's "Address and search bar". When YouTube is ALREADY open on screen showing results and the user asks to play a displayed song/video (e.g. "उसका ही गाना बजाओ" / "play that song on screen"), NEVER reopen YouTube or search again and NEVER stall talking — immediately call act(["click @#N"]) or act(["click @\"<visible title>\""]) in ONE fast call!
   Numbered Element Clicking (Set-of-Mark, <1 ms cached): Each screen frame has tiny numbered pills (#1, #2, #3...) over interactive elements and a cached [SoM #1..#N] list. ALWAYS prefer click @#N (e.g. click @#14) whenever you see the target's number — numbers stay remembered on the same page for instant repeat clicks! Otherwise use @"short description" or a find ref (@t1). Never write pixel coordinates.
   Persistent Goal Completion & Action Chunking (NEVER STOP MID-TASK!):
   - Pack deterministic multi-step sequences into ONE act([...]) batch (e.g. ["click @#3", "type \\"query\\"", "press enter"]).
@@ -370,6 +370,8 @@ class LiveAgent:
         self.som = SoMIndex()
         self._last_som_ax_t: float = 0.0
         self._last_pushed_frame_seq: int = 0
+        self._last_frame_sent_mono: float = 0.0
+        self._utterance_prewarmed_domains: set[str] = set()
         if resolver is not None and hasattr(resolver, "on_ax_cands"):
             resolver.on_ax_cands = self._ingest_ax_cands
         self._barged: set[str] = set()  # call ids cancelled by a barge-in
@@ -580,6 +582,7 @@ class LiveAgent:
                 self.metrics.frames_sent += 1
                 self._last_pushed_frame_seq = max(getattr(self, "_last_pushed_frame_seq", 0), f.seq)
                 last_sent = time.monotonic()
+                self._last_frame_sent_mono = last_sent
                 prev = thumb
                 if not self.backend.prefers_crops and self.som.current is not None:
                     await self._maybe_push_uia_context()
@@ -648,6 +651,7 @@ class LiveAgent:
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
+            self.last_voice_t = s.clock.now()
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             if self.user_text.strip():
                 with suppress(Exception):
@@ -661,7 +665,7 @@ class LiveAgent:
                     if av.summary:
                         self.trace.append({"t": round(s.clock.now(), 3), "av_fusion": av.summary})
             if not self.heard_stop:
-                self._maybe_prewarm(self.user_text)
+                self._maybe_prewarm(self.user_text, is_final=ev.final)
             if ev.final and self.duplex and is_stop(ev.text):
                 await self._spoken_stop()
         elif ev.kind == "transcript_out":
@@ -676,13 +680,20 @@ class LiveAgent:
                 self._turn_audio_bytes += len(ev.audio)
                 await s.emit_media(3, ev.audio)
         elif ev.kind == "activity":
+            self.last_voice_t = s.clock.now()
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 self.user_text = ""
+                self._utterance_prewarmed_domains.clear()
                 if self.duplex:
                     self.heard_stop = False
                     await self._barge_in()
+            else:
+                if getattr(self.backend, "handles_audio_directly", False):
+                    t_sync = asyncio.create_task(self._push_fresh_frame_if_stale(min_age_s=1.2))
+                    self.tasks.add(t_sync)
+                    t_sync.add_done_callback(self.tasks.discard)
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
@@ -715,7 +726,26 @@ class LiveAgent:
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
 
-    def _maybe_prewarm(self, text: str) -> None:
+    def _active_site_urls(self) -> list[str]:
+        """Infer active website URLs from the foreground browser window title for prewarm deduplication."""
+        title = self._window_title().lower()
+        if not title:
+            return []
+        urls: list[str] = []
+        for keyword, url in (
+            ("youtube", "https://www.youtube.com"),
+            ("gmail", "https://mail.google.com"),
+            ("github", "https://github.com"),
+            ("chatgpt", "https://chatgpt.com"),
+            ("wikipedia", "https://wikipedia.org"),
+            ("whatsapp", "https://web.whatsapp.com"),
+            ("instagram", "https://www.instagram.com"),
+        ):
+            if keyword in title:
+                urls.append(url)
+        return urls
+
+    def _maybe_prewarm(self, text: str, *, is_final: bool = True) -> None:
         s = self.s
         cfg = getattr(s, "cfg", None)
         if not bool(getattr(cfg, "prewarm", False)):
@@ -740,13 +770,32 @@ class LiveAgent:
             return
         state = getattr(s, "state", None)
         frontmost = state.get("frontmost_app") if isinstance(state, dict) else None
+        active_urls = self._active_site_urls()
         target = extract_prewarm_target(
             cleaned,
             frontmost_app=frontmost,
+            active_urls=active_urls,
             allow_generic_browser_app=False,
         )
-        if target is None or pw.recently_warmed(target.target):
+        if target is None:
             return
+        # Never fire Stage-2 search URLs on incomplete mid-speech partial transcripts
+        # (prevents cut-off partial queries like "Arijit" before "Singh" or "Opening" garbage tabs).
+        if not is_final:
+            if target.stage >= 2:
+                return
+            # On YouTube/Google (especially in Hindi/Hinglish where "search karo / song bajao"
+            # comes at the END of the sentence), always wait for `is_final=True` so ONE exact
+            # search or homepage tab opens instead of homepage + cut-off partial + final tab!
+            if target.domain in ("youtube.com", "google.com"):
+                return
+        # Never open multiple tabs for the same domain within the same spoken utterance.
+        if target.domain and target.domain in self._utterance_prewarmed_domains:
+            return
+        if pw.recently_warmed(target.target) or pw.already_covered(target.target):
+            return
+        if target.domain:
+            self._utterance_prewarmed_domains.add(target.domain)
         with suppress(RuntimeError):
             pw.in_flight = asyncio.get_running_loop().create_task(self._run_live_prewarm(target))
 
@@ -912,7 +961,42 @@ class LiveAgent:
             return som.current
         return som.build(cands, frame.width, frame.height, window_key=self._window_key())
 
-    async def _push_post_act_sync_frame(self) -> bool:
+    async def _push_fresh_frame_if_stale(self, *, min_age_s: float = 1.2) -> bool:
+        """Push a fresh SoM-annotated screen frame when user finishes speaking on WebRTC duplex."""
+        if time.monotonic() - getattr(self, "_last_frame_sent_mono", 0.0) < min_age_s:
+            return False
+        backend = getattr(self, "backend", None)
+        ring = getattr(self.s, "ring", None)
+        if backend is None or ring is None or not callable(getattr(backend, "send_frame", None)):
+            return False
+        fresh = ring.newest() if callable(getattr(ring, "newest", None)) else None
+        if fresh is None or self.frame_held(fresh):
+            return False
+        som_snap = await self._refresh_som_for_frame(fresh, allow_ax_query=True, force=True, ax_timeout=0.35)
+        send = fresh
+        if som_snap is not None and som_snap.elements and getattr(self, "som", None) is not None:
+            with suppress(Exception):
+                tagged = self.som.annotate_jpeg(fresh.jpeg, som_snap)
+                send = Frame(
+                    tagged,
+                    fresh.width,
+                    fresh.height,
+                    fresh.t,
+                    seq=fresh.seq,
+                    meta=dict(fresh.meta, som_count=len(som_snap.elements), vad_end_sync=True),
+                    thumb_luma=getattr(fresh, "thumb_luma", None),
+                )
+        with suppress(Exception):
+            async with asyncio.timeout(0.35):
+                sent = await backend.send_frame(send, "")
+                if sent:
+                    self.metrics.frames_sent += 1
+                    self._last_pushed_frame_seq = max(getattr(self, "_last_pushed_frame_seq", 0), fresh.seq)
+                    self._last_frame_sent_mono = time.monotonic()
+                    return True
+        return False
+
+    async def _push_post_act_sync_frame(self, *, navigated: bool = False) -> bool:
         """Wait briefly for the post-action screen, stamp fresh SoM #1..#N badges, and push to the model
         BEFORE toolResponse returns — bounded tightly so clicks stay sub-400ms."""
         backend = getattr(self, "backend", None)
@@ -925,14 +1009,31 @@ class LiveAgent:
         if act_t is None:
             return False
         fresh: Frame | None = None
-        with suppress(Exception):
-            fresh = await ring.wait_for(lambda f: getattr(f, "t", 0.0) > act_t + 0.06, timeout=0.18)
+        if navigated:
+            # Give a newly opened URL/tab up to 1.1s to leave "Untitled"/"New tab" so the synced
+            # frame & #N elements already show the real loaded page instead of a blank tab.
+            deadline = time.monotonic() + 1.1
+            while time.monotonic() < deadline:
+                win_low = self._window_title().lower()
+                if win_low and not any(tok in win_low for tok in ("untitled", "new tab", "about:blank")):
+                    with suppress(Exception):
+                        fresh = await ring.wait_for(lambda f: getattr(f, "t", 0.0) > act_t + 0.12, timeout=0.25)
+                    if fresh is not None:
+                        break
+                await asyncio.sleep(0.12)
+        if fresh is None:
+            with suppress(Exception):
+                fresh = await ring.wait_for(lambda f: getattr(f, "t", 0.0) > act_t + 0.06, timeout=0.18)
         if fresh is None:
             fresh = ring.newest() if callable(getattr(ring, "newest", None)) else None
         if fresh is None or self.frame_held(fresh):
             return False
-        # Reuse warm elements table when fresh, or run a tightly bounded 0.30s UIA query (never stall 900ms!).
-        som_snap = await self._refresh_som_for_frame(fresh, allow_ax_query=True, force=False, ax_timeout=0.30)
+        som_snap = await self._refresh_som_for_frame(
+            fresh,
+            allow_ax_query=True,
+            force=navigated,
+            ax_timeout=(0.45 if navigated else 0.30),
+        )
         send = fresh
         if som_snap is not None and som_snap.elements and getattr(self, "som", None) is not None:
             with suppress(Exception):
@@ -947,7 +1048,7 @@ class LiveAgent:
                     thumb_luma=getattr(fresh, "thumb_luma", None),
                 )
         with suppress(Exception):
-            async with asyncio.timeout(0.30):
+            async with asyncio.timeout(0.35):
                 try:
                     sent = await backend.send_frame(send, "", wait=True)
                 except TypeError:
@@ -955,6 +1056,7 @@ class LiveAgent:
                 if sent:
                     self.metrics.frames_sent += 1
                     self._last_pushed_frame_seq = max(getattr(self, "_last_pushed_frame_seq", 0), fresh.seq)
+                    self._last_frame_sent_mono = time.monotonic()
                     return True
         return False
 
@@ -1200,6 +1302,7 @@ class LiveAgent:
                     return {"ok": ok, "done": [msg], "note": "File created and opened cleanly in a brand-new Notepad tab."}
         done: list[str] = []
         clicked_labels: list[str] = []
+        navigated = False
         t_act0 = time.perf_counter()
         denials = self.denials
         async with self.act_lock:
@@ -1223,22 +1326,30 @@ class LiveAgent:
                     for h in getattr(self, "_last_resolve_hits", ()):
                         clicked_labels.append(f"{h.label} ({h.via}, {h.ms:.1f}ms)")
                     pw = getattr(self.s, "prewarm", None)
-                    if pw is not None:
-                        frame = self.s.ring.newest()
-                        p_cmd = parse_line(
-                            resolved,
-                            width=frame.width if frame else None,
-                            height=frame.height if frame else None,
-                        )
-                        if isinstance(p_cmd, Command) and p_cmd.verb in ("open", "cdp_navigate"):
+                    frame = self.s.ring.newest()
+                    p_cmd = parse_line(
+                        resolved,
+                        width=frame.width if frame else None,
+                        height=frame.height if frame else None,
+                    )
+                    if isinstance(p_cmd, Command) and p_cmd.verb in ("open", "cdp_navigate"):
+                        target_val = str(p_cmd.args.get("text") if p_cmd.verb == "open" else (p_cmd.args.get("url") or "")).strip()
+                        if pw is not None:
                             if pw.in_flight is not None and not pw.in_flight.done():
                                 with suppress(Exception):
                                     await asyncio.wait_for(asyncio.shield(pw.in_flight), timeout=2.0)
-                            target_val = p_cmd.args.get("text") if p_cmd.verb == "open" else p_cmd.args.get("url")
-                            if target_val and pw.already_covered(str(target_val)):
+                            if target_val and pw.already_covered(target_val):
                                 done.append(f"{resolved} (ok: already pre-warmed)")
                                 self.last_act_t = self.s.clock.now()
                                 continue
+                        # Never open a brand-new bare YouTube tab when YouTube is ALREADY active in front!
+                        t_low = target_val.lower().rstrip("/")
+                        if t_low in ("youtube", "https://www.youtube.com", "https://youtube.com") and "youtube" in self._window_title().lower():
+                            done.append(f"{resolved} (ok: YouTube is already open in front — click or search inside it)")
+                            self.last_act_t = self.s.clock.now()
+                            continue
+                        if target_val.lower().startswith(("http://", "https://")):
+                            navigated = True
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
                     done.append(status)
@@ -1247,7 +1358,7 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
-        post_synced = await self._push_post_act_sync_frame()
+        post_synced = await self._push_post_act_sync_frame(navigated=navigated)
         # Note: Do NOT call _maybe_push_uia_context() here — fresh `elements` are already returned
         # inside the toolResponse JSON below; a separate send_text() turn interrupts Gemini Live!
         res: dict[str, Any] = {"ok": True, "done": done}
