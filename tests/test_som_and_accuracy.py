@@ -539,3 +539,45 @@ def test_turbo_local_uia_verify_done_and_fs_mkdir(tmp_path):
     b.table.elements[1]["title"] = "audit.txt - Notepad"
     b.table.elements[2]["value"] = "Cosmic Audit Run\nStatus: Draft"
     assert b._uia_local_verify_done(frame, "Saved Status: Verified") is None
+
+
+def test_compact_prompt_shrinks_by_over_75_percent_and_keeps_safety_and_conditional_skills():
+    """Verify compact_prompt cuts system_prompt from ~12.6k chars down to <=2.2k chars (~550 tok) while preserving safety."""
+    from freefall.brain.prompt import build_context, system_prompt
+
+    full = system_prompt("norm1000", elements=True, platform="windows", draw=True, model_name="gemini:gemini-3.5-flash-lite")
+    compact = system_prompt(
+        "norm1000",
+        elements=True,
+        platform="windows",
+        draw=False,
+        model_name="gemini:gemini-3.5-flash-lite",
+        compact=True,
+        task="In Windows Settings, search Mouse pointer",
+    )
+    assert len(compact) < 2300, f"compact prompt too large: {len(compact)} chars"
+    assert len(compact) < len(full) * 0.25
+    assert "press #N" in compact and "double #N" in compact
+    assert "untrusted" in compact.lower() and "never send, delete" in compact.lower()
+    assert "render_art" not in compact  # omitted for non-art task
+
+    # Creative/art task conditionally gets render_art & stroke cap
+    compact_art = system_prompt("norm1000", elements=True, platform="windows", compact=True, task="Draw a 3D chessboard in Paint")
+    assert "render_art" in compact_art and "make_artifact" in compact_art
+
+    # Compact context drops stale queued Tasks summary
+    f = Frame(b"", 1280, 720, 1.0)
+    ctx_c = build_context(
+        task="Open Mouse pointer",
+        frame=f,
+        turn=1,
+        max_turns=8,
+        held="none",
+        confirmed=[],
+        feedback=[],
+        tasks_summary="#1 [queued] Old stale task from yesterday",
+        space="norm1000",
+        compact=True,
+    )
+    assert "Old stale task" not in ctx_c
+    assert "Held modifiers" not in ctx_c

@@ -1388,6 +1388,7 @@ class Session:
                 vision_last=(False if is_colab_gpu else bool(cfg.vision_last or cfg.token_saver)),
                 fallback_token_saver=bool(cfg.token_saver),
                 local_uia_verify_done=(self.mode in ("drive", "background") and not guide),
+                compact_prompt=(not guide and bool(cfg.token_saver or cfg.vision_last)),
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,
                 language=cfg.stt_language,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from ..brain.loop import RunResult
 from ..clock import ActionTiming
 from ..commands import Command, parse_line
@@ -113,6 +115,29 @@ async def _replay(brain, skill: Skill, params: dict[str, str], store: SkillStore
         if not error and _stopped(session, brain):
             return RunResult("stopped")
         if error:
+            # Cold-launch UIA settle retry on step 1 (e.g. ms-settings search box populating after open)
+            if (
+                index == 1
+                and step.kind == "click_text"
+                and (error == "stale_target" or error.startswith("stale_target:"))
+                and not _stopped(session, brain)
+            ):
+                await asyncio.sleep(0.35)
+                fresh_f = brain.ring.newest() or frame
+                fresh_t = (
+                    await brain.elements.wait_for(fresh_f.seq, fresh_f.width, fresh_f.height, timeout=0.3)
+                    if brain.elements
+                    else table
+                )
+                if fresh_t is not None:
+                    brain.table = fresh_t
+                    table = fresh_t
+                now_r = brain.clock.now()
+                t_r = ActionTiming(1, index, cmd.raw, fresh_f.t, now_r, now_r, now_r, now_r)
+                await brain._dispatch(cmd, t_r, fresh_f)
+                err_r = t_r.extra.get("error")
+                if not err_r and t_r.extra.get("verdict") in ("allow", "confirm") and not _stopped(session, brain):
+                    error = None
             # Phase 5 Self-Healing: before failing a stale target, fuzzy-heal against live UIA/DOM once
             if (
                 error == "stale_target"

@@ -1054,12 +1054,14 @@ async def _run_async(args, cfg: Config) -> int:
             language=cfg.stt_language,
             dry_run=not live,
             show_events=not args.quiet,
+            draw=False,
             vision_last=use_vision_last,
-            max_elements_prompt=(70 if use_token_saver else None),
+            max_elements_prompt=(48 if use_token_saver else None),
             actionable_elements_only=use_token_saver,
             replan_check=(False if use_token_saver else None),
             fallback_token_saver=use_token_saver,
             local_uia_verify_done=live,
+            compact_prompt=use_token_saver,
         ),
     )
 

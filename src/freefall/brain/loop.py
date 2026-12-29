@@ -264,6 +264,7 @@ class BrainConfig:
     local_only: bool = False
     set_of_mark: bool = True
     local_uia_verify_done: bool = False
+    compact_prompt: bool = False
 
 
 # macOS chords loginwindow handles even when posted to one app's process
@@ -2221,10 +2222,11 @@ class Brain:
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        el_limit = self.cfg.max_elements_prompt or (45 if self.cfg.compact_prompt else 150)
         element_lines = (
             table.lines(
                 self.space,
-                limit=self.cfg.max_elements_prompt or 150,
+                limit=el_limit,
                 actionable_only=self.cfg.actionable_elements_only,
             )
             if table
@@ -2314,14 +2316,19 @@ class Brain:
             if self.cfg.actionable_elements_only and table:
                 # Without a screenshot, keep readable static text elements (e.g. Calculator display,
                 # Settings status labels) while still skipping decorative images and saving JPEG tokens.
+                vl_limit = self.cfg.max_elements_prompt or (60 if self.cfg.compact_prompt else 150)
                 element_lines = table.lines(
                     self.space,
-                    limit=self.cfg.max_elements_prompt or 150,
+                    limit=vl_limit,
                     actionable_only=False,
                 )
             hints.append(
-                'Vision-Last: screenshot omitted because structured UI elements are listed above. '
-                'Use press #N, type #N, click_text "Label", or wait_for "Label"; write see if you need a fresh screenshot.'
+                'Vision-Last: no screenshot; use #N, click_text "Label", or see.'
+                if self.cfg.compact_prompt
+                else (
+                    'Vision-Last: screenshot omitted because structured UI elements are listed above. '
+                    'Use press #N, type #N, click_text "Label", or wait_for "Label"; write see if you need a fresh screenshot.'
+                )
             )
         som_images = list(frames)
         if (
@@ -2375,6 +2382,7 @@ class Brain:
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
             dt_ms=dt_ms,
             compacted_summary=compacted_summary,
+            compact=self.cfg.compact_prompt,
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
@@ -2401,6 +2409,8 @@ class Brain:
             ultra=self.cfg.ultra_thinking,
             cdp=bool(dom_items),
             model_name=getattr(self.provider, "name", ""),
+            compact=self.cfg.compact_prompt,
+            task=self.task,
         )
         if not self.cfg.guide and not self.cfg.dry_run and self._precompactor.should_trigger(turn, len(self.confirmed)):
             sidecar_cand = getattr(_primary, "run_sidecar_prompt", None)
