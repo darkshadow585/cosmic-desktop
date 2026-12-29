@@ -130,7 +130,9 @@ STOP = {
     "here",
 }
 INTERACTIVE = (
-    TEXT_ROLES | BUTTON_ROLES | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText"}
+    TEXT_ROLES
+    | BUTTON_ROLES
+    | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText", "ocr"}
 )
 
 
@@ -217,6 +219,9 @@ def score_candidate(
     if roles:
         if role in roles:
             s = s + 0.3
+        elif role == "ocr":
+            # Native Windows.Media.Ocr nodes don't expose button/text roles: preserve exact text hits!
+            s = s * 0.9
         else:
             s = s * 0.5
     # Never hijack in-page "Search" boxes (YouTube/Google/Docs) with Chrome's top "Address and search bar"
@@ -233,6 +238,8 @@ def score_candidate(
             s *= 0.45
     if role == "AXStaticText":
         s *= 0.8
+    elif role == "ocr":
+        s *= 0.88
     elif role not in INTERACTIVE:
         s *= 0.6
     if c.get("w", 1) <= 0 or c.get("h", 1) <= 0:
@@ -389,6 +396,7 @@ class Resolver:
         self.frame = frame
         self.chooser = chooser  # a Decider; None disables the choice tier
         self.max_choices = max_choices
+        self.on_ax_cands: Callable[[list[dict]], None] | None = None
         self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "grounder_fallback": 0, "miss": 0}
 
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
@@ -494,6 +502,11 @@ class Resolver:
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
                 break
+            if cands and self.on_ax_cands is not None:
+                try:
+                    self.on_ax_cands(cands)
+                except Exception:
+                    pass
             m = match_ax(target, cands)
             if m:
                 c, s = m
@@ -511,7 +524,7 @@ class Resolver:
         frame = self.frame()
         if frame is not None:
             if self.grounder is not None and not self._grounder_breaker.is_open():
-                primary_timeout = 6.0 if self.fallback_grounder is not None else 15.0
+                primary_timeout = 5.5
                 try:
                     async with asyncio.timeout(primary_timeout):
                         pt = await self.grounder.locate(target, frame)

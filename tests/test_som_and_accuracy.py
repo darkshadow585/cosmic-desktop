@@ -207,3 +207,120 @@ def test_live_agent_som_click_is_instant_and_returns_verified_clicked_label():
         assert agent.som.hits == 2
 
     asyncio.run(run())
+
+
+def test_ocr_role_nodes_match_close_button_without_cloud_grounder():
+    # Simulates Microsoft Office Activation Wizard where UIA missed Close, and WinOcr detected it.
+    cands = [
+        {"role": "AXButton", "title": "Sign in", "x": 450, "y": 320, "w": 90, "h": 30},
+        {"role": "ocr", "title": "Close", "x": 790, "y": 480, "w": 54, "h": 24},
+        {"role": "ocr", "title": "Skip for now", "x": 620, "y": 480, "w": 110, "h": 24},
+    ]
+    for query in ("Close", "Close button", "Skip for now"):
+        hit = match_ax(query, cands)
+        assert hit is not None, f"OCR node missed for {query!r}"
+        el, score = hit
+        assert el["role"] == "ocr" and score >= 0.75
+
+
+def test_post_act_sync_pushes_fresh_som_frame_and_opportunistic_som_build():
+    frames_pushed: list[Frame] = []
+
+    class FakeBackend(FakeLiveBackend):
+        prefers_crops = False
+
+        async def send_frame(self, frame: Frame, note: str = "", *, wait: bool = False) -> bool:
+            frames_pushed.append(frame)
+            return True
+
+    def _jpeg(color):
+        buf = BytesIO()
+        Image.new("RGB", (640, 360), color).save(buf, "JPEG")
+        return buf.getvalue()
+
+    class SyncSession:
+        def __init__(self):
+            self.now_t = 10.0
+            self.clock = SimpleNamespace(now=lambda: self.now_t)
+            self._frame = Frame(_jpeg((10, 10, 10)), 640, 360, 10.0, seq=1)
+            self.ring = SimpleNamespace(
+                newest=lambda: self._frame,
+                seq=1,
+                wait_for=self._wait_for_frame,
+            )
+            self.elements = None
+            self.cfg = SimpleNamespace(dry_run=False, prewarm=False, data_dir="")
+            self.mode = "drive"
+            self.owner = False
+            self.telemetry = None
+            self.memory = ""
+            self.history = []
+
+        async def _wait_for_frame(self, pred, timeout=1.0):
+            return self._frame if pred(self._frame) else None
+
+        def active_fg(self):
+            return SimpleNamespace(exe="msedge.exe", title="Search Results - YouTube")
+
+        def live_turn(self):
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _cm():
+                yield True
+
+            return _cm()
+
+        async def live_act(self, lines):
+            # Simulate a post-click screen arriving 150ms after the click!
+            self._frame = Frame(_jpeg((30, 50, 80)), 640, 360, 10.25, seq=2)
+            return [f"{lines[0]} (ok)"]
+
+        async def emit(self, *a, **kw):
+            pass
+
+    ax_calls = 0
+
+    async def ax_query():
+        nonlocal ax_calls
+        ax_calls += 1
+        return [
+            {"role": "AXComboBox", "title": "Search", "x": 180, "y": 100, "w": 260, "h": 34},
+            {"role": "AXLink", "title": "Mix - Best Hindi Songs", "x": 120, "y": 180, "w": 320, "h": 60},
+        ]
+
+    async def run():
+        s = SyncSession()
+        resolver = Resolver(ax_query=ax_query, grounder=None, frame=s.ring.newest)
+        agent = LiveAgent(s, FakeBackend(), resolver, decider=None)
+        res = await agent.tool_act(['click @"Search"'])
+        assert res["ok"] is True
+        assert res.get("post_screen_synced") is True
+        assert "continue_hint" in res
+        assert len(frames_pushed) == 1
+        assert frames_pushed[0].meta.get("post_act_sync") is True
+        assert agent.som.builds >= 1
+        assert "Mix - Best Hindi Songs" in res.get("elements", "")
+
+    asyncio.run(run())
+
+
+def test_ufo2_native_excel_xlsx_fastpath_creates_valid_workbook(tmp_path):
+    import zipfile
+    from freefall.excel_fast import create_xlsx_fast
+
+    spec = "Monthly Sales\nMonth,Revenue,Profit\nJan,50000,12000\nFeb,65000,18000"
+    res = create_xlsx_fast(spec, out_dir=tmp_path, open_file=False)
+    assert res["ok"] is True
+    assert res["rows"] == 3 and res["cols"] == 3
+    path = tmp_path / res["filename"]
+    assert path.is_file() and path.suffix == ".xlsx"
+    with zipfile.ZipFile(path, "r") as zf:
+        names = set(zf.namelist())
+        assert {"[Content_Types].xml", "xl/workbook.xml", "xl/styles.xml", "xl/worksheets/sheet1.xml"} <= names
+        sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        assert "<v>50000</v>" in sheet_xml
+        assert "Revenue" in sheet_xml
+    print(f"EXCEL_FASTPATH_BENCH: ms={res['ms']} size={path.stat().st_size}B")
+    assert res["ms"] < 200.0
+

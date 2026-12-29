@@ -59,8 +59,13 @@ Tools:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
   To open Notepad with a NEW story/note/draft FAST (instant, zero typing delay, never overwriting existing text): ALWAYS pass open "Notepad" followed by type "full text" in the same act([...]) call — Freefall creates a brand-new file natively and launches Notepad immediately. When act returns "fast-path: wrote ... Notepad", the file is already written and opened.
+  To create an Excel spreadsheet/report/table FAST (instant <25 ms, zero Office Activation Wizard popups): call task(op="create_sheet", text="Title\\nCol1,Col2\\nVal1,Val2") — Freefall writes a real formatted .xlsx file in Documents\\CosmicSheets and opens it immediately.
   Fast Web Search (NEVER type into the wrong search bar): When asked to search on YouTube or Google, open the direct search URL in one step — e.g. open "https://www.youtube.com/results?search_query=mix+song" or open "https://www.google.com/search?q=..." — instead of clicking browser bars. When already on YouTube/a site, click its numbered in-page Search input (@#N), NEVER Chrome's "Address and search bar".
   Numbered Element Clicking (Set-of-Mark, <1 ms cached): Each screen frame has tiny numbered pills (#1, #2, #3...) over interactive elements and a cached [SoM #1..#N] list. ALWAYS prefer click @#N (e.g. click @#14) whenever you see the target's number — numbers stay remembered on the same page for instant repeat clicks! Otherwise use @"short description" or a find ref (@t1). Never write pixel coordinates.
+  Persistent Goal Completion & Action Chunking (NEVER STOP MID-TASK!):
+  - Pack deterministic multi-step sequences into ONE act([...]) batch (e.g. ["click @#3", "type \\"query\\"", "press enter"]).
+  - After every act(...), Freefall immediately syncs the FRESH post-action screenshot and updated #1..#N elements BEFORE replying to you. Inspect them immediately: if the user's FULL goal is NOT yet complete (e.g. an app opened, a popup like Activation Wizard/Sign-in/Cookies appeared, or search results loaded and the requested item still needs clicking), DO NOT STOP OR WAIT FOR THE USER — immediately call act(...) for the next step until the entire goal is verified complete!
+  - For complex 5+ step workflows (multi-app jobs, web forms, bulk file ops, waiting for generation/downloads), hand the complete goal immediately to task(op="delegate", text=...) so the autonomous persistent planner executes it end-to-end without stopping while you keep conversing.
   Strict Honesty & Verification (CRITICAL): Briefly narrate when starting a search or action (e.g. "YouTube par mix song search kar raha hoon..."), and NEVER claim you opened, searched, or played a requested item until act(...) returns AND its `clicked`, `active_window`, `elements`, or check(...) ACTUALLY confirms the exact requested item! If `clicked` shows a different video/link than requested, honestly say so right away and click the right @#N — never claim the wrong song or page succeeded.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
   Workflow: if the requested app or website is already open on screen (e.g., pre-warmed while the user spoke), do NOT open it again—proceed directly to the next step. NEVER open both `open "Chrome"` and `cdp_navigate` for the same request: use `open "App or URL"` for normal apps and websites in the user's browser; use `cdp_navigate` / `cdp_click` / `cdp_type` ONLY when CDP Browser DOM is already active or the user explicitly asked for CDP / isolated / ad-free / background browsing. For fast 1–3 step visible actions, run act(...) immediately. For long multi-step or waiting jobs (e.g., send a prompt on ChatGPT, wait for image generation, download the image, and save it to a folder), hand the complete ordered workflow to task(op="delegate", text=...) so the background planner executes it end-to-end while you keep conversing live and notify the user when done.
@@ -128,13 +133,13 @@ TOOLS = [
     ),
     ToolSpec(
         "task",
-        "Task list, delegation, and persistent user profile memory. op: delegate, add, status, stop, remember, forget, profile.",
+        "Task list, persistent delegation, native Excel .xlsx creation, and user profile memory. op: delegate, create_sheet, add, status, stop, remember, forget, profile.",
         {
             "type": "object",
             "properties": {
                 "op": {
                     "type": "string",
-                    "enum": ["delegate", "add", "status", "stop", "remember", "forget", "profile"],
+                    "enum": ["delegate", "create_sheet", "add", "status", "stop", "remember", "forget", "profile"],
                 },
                 "text": {"type": "string"},
             },
@@ -364,6 +369,9 @@ class LiveAgent:
         self._last_uia_push_t: float = 0.0
         self.som = SoMIndex()
         self._last_som_ax_t: float = 0.0
+        self._last_pushed_frame_seq: int = 0
+        if resolver is not None and hasattr(resolver, "on_ax_cands"):
+            resolver.on_ax_cands = self._ingest_ax_cands
         self._barged: set[str] = set()  # call ids cancelled by a barge-in
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
@@ -519,6 +527,8 @@ class LiveAgent:
                 await asyncio.sleep(min(wait, 0.1))
             f = ring.newest()
             last_seq = f.seq
+            if f.seq <= getattr(self, "_last_pushed_frame_seq", 0):
+                continue
             if self.frame_held(f):
                 self.metrics.frames_skipped += 1
                 continue
@@ -568,6 +578,7 @@ class LiveAgent:
                         pass
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
+                self._last_pushed_frame_seq = max(getattr(self, "_last_pushed_frame_seq", 0), f.seq)
                 last_sent = time.monotonic()
                 prev = thumb
                 if not self.backend.prefers_crops and self.som.current is not None:
@@ -860,7 +871,23 @@ class LiveAgent:
             return f"{title} ({exe})"[:140]
         return (title or exe)[:140]
 
-    async def _refresh_som_for_frame(self, frame: Frame | None, *, allow_ax_query: bool = False) -> SoMSnapshot | None:
+    def _ingest_ax_cands(self, cands: list[dict]) -> None:
+        """Opportunistically populate SoMIndex from every Resolver ax_query() call (0 ms extra query!)."""
+        som = getattr(self, "som", None)
+        if som is None or not cands:
+            return
+        frame = self.s.ring.newest() if getattr(self.s, "ring", None) is not None else None
+        if frame is None:
+            return
+        som.build(cands, frame.width, frame.height, window_key=self._window_key())
+
+    async def _refresh_som_for_frame(
+        self,
+        frame: Frame | None,
+        *,
+        allow_ax_query: bool = False,
+        force: bool = False,
+    ) -> SoMSnapshot | None:
         som = getattr(self, "som", None)
         if som is None or frame is None:
             return som.current if som is not None else None
@@ -868,20 +895,66 @@ class LiveAgent:
         els = getattr(self.s, "elements", None)
         table = getattr(els, "latest", None) if els is not None else None
         raw_els = getattr(table, "elements", None) if table is not None else None
-        if isinstance(raw_els, dict) and raw_els:
+        if isinstance(raw_els, dict) and raw_els and not force:
             cands = [e for e in raw_els.values() if isinstance(e, dict)]
         elif allow_ax_query and self.resolver is not None and callable(getattr(self.resolver, "ax_query", None)):
             now = self.s.clock.now()
-            if isinstance(now, (int, float)) and now - getattr(self, "_last_som_ax_t", 0.0) >= 0.45:
-                self._last_som_ax_t = now
+            if force or (isinstance(now, (int, float)) and now - getattr(self, "_last_som_ax_t", 0.0) >= 0.45):
+                self._last_som_ax_t = now if isinstance(now, (int, float)) else 0.0
                 with suppress(Exception):
-                    async with asyncio.timeout(0.28):
+                    # 0.90s handles cold Windows UIA scans (~200-350ms); warm Stage 1B cache hits take 0.03ms.
+                    async with asyncio.timeout(0.90):
                         got = await self.resolver.ax_query()
                         if isinstance(got, list):
                             cands = [e for e in got if isinstance(e, dict)]
         if not cands:
             return som.current
         return som.build(cands, frame.width, frame.height, window_key=self._window_key())
+
+    async def _push_post_act_sync_frame(self) -> bool:
+        """Wait briefly for the post-action screen, stamp fresh SoM #1..#N badges, and push to the model
+        BEFORE toolResponse returns — eliminating the 1 FPS 'sees screen after clicking' lag!"""
+        backend = getattr(self, "backend", None)
+        if backend is None or getattr(backend, "prefers_crops", False):
+            return False
+        ring = getattr(self.s, "ring", None)
+        if ring is None or not callable(getattr(ring, "wait_for", None)):
+            return False
+        act_t = self.last_act_t
+        if act_t is None:
+            return False
+        fresh: Frame | None = None
+        with suppress(Exception):
+            fresh = await ring.wait_for(lambda f: getattr(f, "t", 0.0) > act_t + 0.10, timeout=0.38)
+        if fresh is None:
+            fresh = ring.newest() if callable(getattr(ring, "newest", None)) else None
+        if fresh is None or self.frame_held(fresh):
+            return False
+        som_snap = await self._refresh_som_for_frame(fresh, allow_ax_query=True, force=True)
+        send = fresh
+        if som_snap is not None and som_snap.elements and getattr(self, "som", None) is not None:
+            with suppress(Exception):
+                tagged = self.som.annotate_jpeg(fresh.jpeg, som_snap)
+                send = Frame(
+                    tagged,
+                    fresh.width,
+                    fresh.height,
+                    fresh.t,
+                    seq=fresh.seq,
+                    meta=dict(fresh.meta, som_count=len(som_snap.elements), post_act_sync=True),
+                    thumb_luma=getattr(fresh, "thumb_luma", None),
+                )
+        with suppress(Exception):
+            async with asyncio.timeout(0.85):
+                try:
+                    sent = await backend.send_frame(send, "", wait=True)
+                except TypeError:
+                    sent = await backend.send_frame(send, "")
+                if sent:
+                    self.metrics.frames_sent += 1
+                    self._last_pushed_frame_seq = max(getattr(self, "_last_pushed_frame_seq", 0), fresh.seq)
+                    return True
+        return False
 
     def _lookup_som(self, desc: str | None, som_digits: str | None = None) -> Found | None:
         som = getattr(self, "som", None)
@@ -1168,6 +1241,7 @@ class LiveAgent:
                         if act_denied(status):
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
+        post_synced = await self._push_post_act_sync_frame()
         await self._maybe_push_uia_context()
         res: dict[str, Any] = {"ok": True, "done": done}
         if clicked_labels:
@@ -1177,7 +1251,13 @@ class LiveAgent:
             res["active_window"] = after_win
         som_legend = self._format_compact_uia()
         if som_legend:
-            res["elements"] = som_legend[:750]
+            res["elements"] = som_legend[:850]
+        if post_synced:
+            res["post_screen_synced"] = True
+            res["continue_hint"] = (
+                "Post-action screen & #N elements are synced. If the user's overall goal is NOT yet complete, "
+                "immediately call act(...) for the next step without stopping."
+            )
         tel = getattr(self.s, "telemetry", None)
         if tel is not None:
             tel.event(
@@ -1186,6 +1266,7 @@ class LiveAgent:
                 lines=len(batch),
                 clicked=clicked_labels[:4],
                 window=after_win[:100],
+                synced=post_synced,
             )
         return res
 
@@ -1277,6 +1358,13 @@ class LiveAgent:
                 "state": t["state"],
                 "note": "the planner is working; you will get a note when it ends",
             }
+        if op == "create_sheet":
+            if not text.strip():
+                return {"ok": False, "error": "create_sheet needs title and CSV/pipe table rows"}
+            from ..excel_fast import create_xlsx_fast
+
+            dry = bool(getattr(getattr(s, "cfg", None), "dry_run", False))
+            return create_xlsx_fast(text, open_file=not dry)
         if op == "add":
             t = s.tasks.add(text)
             await s.publish_tasks()

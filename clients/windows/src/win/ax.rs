@@ -507,6 +507,7 @@ impl Accessibility for WinAx {
             .map(|(hwnd, _)| (hwnd, probe::class_name(probe::hwnd(hwnd))))
             .collect();
         let classes: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
+        let mut scanned_roots: Vec<isize> = Vec::new();
         for hwnd in winlist::ax_windows(&classes) {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
@@ -514,6 +515,10 @@ impl Accessibility for WinAx {
             if pid != target.pid {
                 continue; // changed owner between the list and the read
             }
+            if scanned_roots.contains(&root) {
+                continue;
+            }
+            scanned_roots.push(root);
             // SAFETY: a window of the target, checked just above.
             let root = match unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(root), &self.cache) } {
                 Ok(r) => r,
@@ -523,13 +528,32 @@ impl Accessibility for WinAx {
             map_rects(&mut e, region, frame);
             self.last.push(e);
         }
+        // Modal popup dialogs (e.g. Office Activation Wizard, Save As, Sign-In) can sit on the
+        // foreground HWND even when omitted from the main window list: scan if owned by target.
+        if !self.background
+            && let Some(fg) = probe::foreground_window()
+        {
+            let (fg_pid, fg_root) = probe::owner_of(fg);
+            if fg_pid == target.pid
+                && !scanned_roots.contains(&fg_root)
+                && let Ok(root) = unsafe { self.uia.ElementFromHandleBuildCache(probe::hwnd(fg_root), &self.cache) }
+                && let Ok(mut e) = self.read(&root, false, 0)
+            {
+                map_rects(&mut e, region, frame);
+                self.last.push(e);
+            }
+        }
+        fn has_dialog(e: &UiaElement) -> bool {
+            uia::is_dialog(e) || e.children.iter().any(has_dialog)
+        }
+        let has_modal = self.last.iter().any(has_dialog);
         let start = probe::memo_start_time();
         let mut nodes: Vec<AxNode> = self.last.iter().map(|e| uia::to_ax(e, &start)).collect();
         if !self.background
             && let Some(shared) = &self.shared_frame
         {
             let (existing, _) = freefall_client_core::privacy::element_table(&nodes, target, frame);
-            if super::ocr::should_augment_with_ocr(&existing, frame)
+            if (has_modal || super::ocr::should_augment_with_ocr(&existing, frame))
                 && let Ok(slot) = shared.lock()
                 && let Some((bgra, secrets)) = slot.as_ref()
             {

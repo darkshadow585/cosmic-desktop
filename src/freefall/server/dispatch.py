@@ -769,7 +769,7 @@ class SessionBrain(Brain):
             raise ValueError("need a frame and at least one command")
         # The table read for this frame, as a planner turn waits for it
         # (BrainLoop._turn): the client sends it just after the frame.
-        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        table = await self.elements.wait_for(frame.seq, frame.width, frame.height, timeout=0.08) if self.elements else None
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
@@ -784,11 +784,13 @@ class SessionBrain(Brain):
                         # table (`_plan`, then the name and dialog floors). A
                         # direct command has no task words for the offline
                         # decider to score, so without it a click on Send ran
-                        # as an ordinary click (public #1573). Each line reads
-                        # the table for the newest frame: an earlier line of
-                        # the batch may have opened a dialog.
+                        # as an ordinary click (public #1573). Reuse `table` on
+                        # line 1 when the frame has not changed (avoids a second wait).
                         newest = self.ring.newest() or frame
-                        self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height)
+                        if i == 1 and newest.seq == frame.seq and table is not None:
+                            self.table = table
+                        else:
+                            self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height, timeout=0.08)
                     t = self.clock.now()
                     await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
                     last = self.timings[-1].extra

@@ -252,7 +252,7 @@ fn smooth_glide_first_move(events: &[PlannedEvent], screen: keys::VirtualScreen)
         return;
     }
     let before = monitor::user_input_count();
-    let steps = ((dist / 45.0).round() as usize).clamp(14, 26);
+    let steps = ((dist / 130.0).round() as usize).clamp(5, 9);
     for i in 1..steps {
         if monitor::user_input_count() != before {
             return;
@@ -262,7 +262,7 @@ fn smooth_glide_first_move(events: &[PlannedEvent], screen: keys::VirtualScreen)
         if let Ok(recs) = keys::records(&[PlannedEvent::MouseMove { x: nx, y: ny }], screen) {
             let _ = send(&recs);
         }
-        std::thread::sleep(Duration::from_millis(6));
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
