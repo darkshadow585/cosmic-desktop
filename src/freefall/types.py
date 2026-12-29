@@ -49,6 +49,8 @@ class Frame:
     diff: float = 0.0  # change score vs previous kept frame (0..255)
     label: str = ""  # e.g. "screen 1 of 2 (cursor here)"
     meta: dict[str, Any] = field(default_factory=dict)
+    # Cached 160px grayscale thumbnail populated during JPEG validation to avoid double PIL decoding.
+    thumb_luma: Any = field(default=None, repr=False, compare=False)
 
     @property
     def mime(self) -> str:

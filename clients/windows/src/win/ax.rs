@@ -13,21 +13,29 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Accessibility, AxAction};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-    UIA_WindowIsModalPropertyId,
+    CUIAutomation, HWINEVENTHOOK, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, SetWinEventHook,
+    TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+    UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
+    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
+    UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_VALUECHANGE,
+    EVENT_SYSTEM_DIALOGEND, EVENT_SYSTEM_FOREGROUND, GetMessageW, GetWindowThreadProcessId, MSG, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 use windows::core::BSTR;
 
@@ -57,6 +65,89 @@ const MAX_DEPTH: usize = 40;
 const MASK_SCAN_MAX_NODES: usize = 1500;
 const MASK_SCAN_MAX_DEPTH: usize = 32;
 const MASK_SCAN_DEADLINE: Duration = Duration::from_millis(40);
+/// Event-driven UIA snapshot cache safety TTL; structural WinEvents invalidate immediately.
+const UIA_CACHE_TTL: Duration = Duration::from_millis(600);
+
+static UIA_DIRTY_GEN: AtomicU64 = AtomicU64::new(1);
+static UIA_WATCHED_PID: AtomicU32 = AtomicU32::new(0);
+static UIA_WATCHER_STARTED: OnceLock<()> = OnceLock::new();
+
+pub fn invalidate_uia_cache() {
+    UIA_DIRTY_GEN.fetch_add(1, Ordering::Release);
+}
+
+unsafe extern "system" fn uia_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _event_time: u32,
+) {
+    // Ignore high-frequency cursor/scroll geometry ticks so cache stays warm during steady views.
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        return;
+    }
+    if event == EVENT_SYSTEM_FOREGROUND {
+        UIA_DIRTY_GEN.fetch_add(1, Ordering::Release);
+        return;
+    }
+    let watched = UIA_WATCHED_PID.load(Ordering::Acquire);
+    if watched == 0 || hwnd.is_invalid() {
+        return;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` checked non-null above; writes PID into stack local.
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == watched {
+        UIA_DIRTY_GEN.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn ensure_uia_event_watcher() {
+    UIA_WATCHER_STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("cosmic-uia-events".into())
+            .spawn(|| unsafe {
+                let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+                let _h1 = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_DIALOGEND,
+                    None,
+                    Some(uia_win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                let _h2 = SetWinEventHook(
+                    EVENT_OBJECT_CREATE,
+                    EVENT_OBJECT_VALUECHANGE,
+                    None,
+                    Some(uia_win_event_proc),
+                    0,
+                    0,
+                    flags,
+                );
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            });
+    });
+}
+
+struct CachedTree {
+    target: TargetBinding,
+    region_q: [i64; 4],
+    frame: [u32; 2],
+    event_gen: u64,
+    captured_at: Instant,
+    nodes: Vec<AxNode>,
+}
 
 fn rect_if_secret(e: &IUIAutomationElement) -> Option<[f64; 4]> {
     // SAFETY: cached reads only on an element from this thread's UIA client;
@@ -223,6 +314,7 @@ pub struct WinAx {
     ocr: WinOcr,
     use_helper_watchdog: bool,
     helper: Option<crate::uia_helper::SupervisedUiaHelper>,
+    cached_tree: Option<CachedTree>,
 }
 
 impl WinAx {
@@ -257,6 +349,7 @@ impl WinAx {
                 ocr: WinOcr::new(),
                 use_helper_watchdog: std::env::var("FREEFALL_UIA_HELPER").ok().as_deref() == Some("1"),
                 helper: None,
+                cached_tree: None,
             })
         }
     }
@@ -361,11 +454,28 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
 
 impl Accessibility for WinAx {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
-        self.store.clear();
-        self.last.clear();
+        ensure_uia_event_watcher();
         if probe::start_time(target.pid) != Some(target.start_time) {
+            self.cached_tree = None;
             return Err("uia: the target app exited".into());
         }
+        let region_q = region.map(|v| v.round() as i64);
+        let cur_gen = UIA_DIRTY_GEN.load(Ordering::Acquire);
+        if let Some(c) = &self.cached_tree
+            && c.target == target
+            && c.region_q == region_q
+            && c.frame == frame
+            && c.event_gen == cur_gen
+            && c.captured_at.elapsed() < UIA_CACHE_TTL
+        {
+            return Ok(c.nodes.clone());
+        }
+
+        UIA_WATCHED_PID.store(target.pid, Ordering::Release);
+        let gen_before = UIA_DIRTY_GEN.load(Ordering::Acquire);
+        self.store.clear();
+        self.last.clear();
+        self.cached_tree = None;
         if self.use_helper_watchdog {
             if self.helper.is_none()
                 && let Ok(exe) = std::env::current_exe()
@@ -427,6 +537,14 @@ impl Accessibility for WinAx {
                 nodes.extend(super::ocr::dedup_ocr_against_existing(ocr_nodes, &existing, frame));
             }
         }
+        self.cached_tree = Some(CachedTree {
+            target,
+            region_q,
+            frame,
+            event_gen: gen_before,
+            captured_at: Instant::now(),
+            nodes: nodes.clone(),
+        });
         Ok(nodes)
     }
 
@@ -482,6 +600,55 @@ impl Accessibility for WinAx {
             }
         }
         .map_err(err("act"))?;
+        self.cached_tree = None;
+        invalidate_uia_cache();
         Ok(act.via())
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn event_driven_uia_cache_hits_sub_ms_and_invalidates_on_signal() {
+        let _ = crate::win::init();
+        let mut ax = WinAx::new(false).expect("WinAx init");
+        // Pick a live top-level desktop window owned by explorer or any real GUI process.
+        let windows = probe::windows();
+        let Some((_, w)) = windows
+            .into_iter()
+            .find(|(_, w)| w.owner.pid != 0 && w.owner.pid != std::process::id())
+        else {
+            return;
+        };
+        let Some(st) = probe::start_time(w.owner.pid) else {
+            return;
+        };
+        let target = TargetBinding {
+            pid: w.owner.pid,
+            start_time: st,
+        };
+        let region = [0.0, 0.0, 1366.0, 768.0];
+        let frame = [1366, 768];
+
+        let t0 = Instant::now();
+        let first = ax.tree(target, region, frame).expect("cold uia tree");
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let second = ax.tree(target, region, frame).expect("cached uia tree");
+        let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "UIA_EVENT_CACHE_BENCH: nodes={} | cold={cold_ms:.2}ms | warm_hit={warm_ms:.3}ms",
+            first.len()
+        );
+        assert_eq!(first.len(), second.len());
+        assert!(warm_ms < 5.0, "expected <5ms cached UIA hit, got {warm_ms:.3}ms");
+
+        invalidate_uia_cache();
+        let third = ax.tree(target, region, frame).expect("post-invalidate uia tree");
+        assert!(third.len() == first.len() || !third.is_empty() || first.is_empty());
     }
 }

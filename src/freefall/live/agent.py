@@ -186,6 +186,27 @@ def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
     return _pcm_rms(pcm) > threshold
 
 
+def diff_luma(
+    prev_thumb: Image.Image | None,
+    cur_thumb: Image.Image,
+    cur_width: int,
+    cur_height: int,
+    threshold: int = 24,
+) -> tuple[float, tuple[int, int, int, int] | None]:
+    """Fast change gate over cached 160px grayscale thumbnails (zero second JPEG decode)."""
+    if prev_thumb is None or prev_thumb.size != cur_thumb.size:
+        return 1.0, (0, 0, cur_width, cur_height)
+    w, h = cur_thumb.size
+    d = ImageChops.difference(prev_thumb, cur_thumb).point(lambda v: 255 if v > threshold else 0)
+    box = d.getbbox()
+    if box is None:
+        return 0.0, None
+    sx, sy = cur_width / max(1, w), cur_height / max(1, h)
+    full = (int(box[0] * sx), int(box[1] * sy), int(box[2] * sx) + 1, int(box[3] * sy) + 1)
+    frac = (box[2] - box[0]) * (box[3] - box[1]) / max(1, w * h)
+    return frac, full
+
+
 def diff_box(
     prev: Image.Image | None, cur: Image.Image, threshold: int = 24
 ) -> tuple[float, tuple[int, int, int, int] | None]:
@@ -196,14 +217,7 @@ def diff_box(
     h = max(1, round(cur.height * w / cur.width))
     a = prev.convert("L").resize((w, h))
     b = cur.convert("L").resize((w, h))
-    d = ImageChops.difference(a, b).point(lambda v: 255 if v > threshold else 0)
-    box = d.getbbox()
-    if box is None:
-        return 0.0, None
-    sx, sy = cur.width / w, cur.height / h
-    full = (int(box[0] * sx), int(box[1] * sy), int(box[2] * sx) + 1, int(box[3] * sy) + 1)
-    frac = (box[2] - box[0]) * (box[3] - box[1]) / (w * h)
-    return frac, full
+    return diff_luma(a, b, cur.width, cur.height, threshold=threshold)
 
 
 QUEUED_AFTER_DENY = "skipped: an earlier action was denied, so this one did not run"
@@ -503,24 +517,38 @@ class LiveAgent:
             if self.frame_held(f):
                 self.metrics.frames_skipped += 1
                 continue
-            try:
-                with Image.open(BytesIO(f.jpeg)) as im:
-                    img = im.convert("RGB")
-            except Exception:
-                continue
-            frac, box = diff_box(prev, img)
+            thumb = getattr(f, "thumb_luma", None)
+            img: Image.Image | None = None
+            if thumb is None:
+                try:
+                    with Image.open(BytesIO(f.jpeg)) as im:
+                        w_t = 160
+                        h_t = max(1, round(im.height * w_t / max(1, im.width)))
+                        thumb = im.convert("L").resize((w_t, h_t))
+                        if self.backend.prefers_crops:
+                            img = im.convert("RGB")
+                except Exception:
+                    continue
+            frac, box = diff_luma(prev, thumb, f.width, f.height)
             # Ignore tiny blinking-caret / clock-tick updates (<0.3% area) so Live doesn't re-bill full frames.
             if box is None or (prev is not None and frac < 0.003):
                 self.metrics.frames_skipped += 1
                 continue
             send, note = f, ""
             if self.backend.prefers_crops and prev is not None and frac < self.crop_below:
-                send, note = self._crop(f, img, box)
-                self.metrics.crops_sent += 1
+                if img is None:
+                    try:
+                        with Image.open(BytesIO(f.jpeg)) as im:
+                            img = im.convert("RGB")
+                    except Exception:
+                        img = None
+                if img is not None:
+                    send, note = self._crop(f, img, box)
+                    self.metrics.crops_sent += 1
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
                 last_sent = time.monotonic()
-                prev = img
+                prev = thumb
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
         x0, y0, x1, y1 = box

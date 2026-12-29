@@ -22,7 +22,7 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-use super::audio::SAMPLE_RATE;
+use super::audio::{MmcssGuard, SAMPLE_RATE};
 
 /// Ring capacity (~300 ms at 24 kHz) so speaker->room->mic delay is always covered.
 const REF_RING_CAP: usize = (SAMPLE_RATE as usize) * 3 / 10;
@@ -227,6 +227,7 @@ fn decode_to_mono_24k(bytes: &[u8], frames: usize, channels: usize, bits: u16, i
 }
 
 fn run_loopback_thread(reference: LoopbackRef, stop_flag: Arc<AtomicBool>) {
+    let _mmcss = MmcssGuard::enter_pro_audio();
     // SAFETY: Balanced COM init/uninit inside dedicated worker thread.
     unsafe {
         let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -344,12 +345,16 @@ unsafe fn run_loopback_inner(reference: &LoopbackRef, stop_flag: &AtomicBool) ->
     Ok(())
 }
 
-/// Pure-Rust double-talk-safe NLMS adaptive echo canceller with coarse delay estimation.
+/// Pure-Rust double-talk-safe NLMS adaptive echo canceller with hysteresis delay tracking
+/// and smooth residual suppression envelope (zero pumping/flicker).
 pub struct NlmsAec {
     weights: Vec<f32>,
     ref_hist: Vec<f32>,
     mic_hist: Vec<f32>,
     delay: usize,
+    pending_delay: usize,
+    pending_votes: u8,
+    res_gain: f32,
     chunk_counter: u64,
     mu: f32,
     eps: f32,
@@ -368,6 +373,9 @@ impl NlmsAec {
             ref_hist: vec![0.0f32; AEC_HIST_LEN],
             mic_hist: vec![0.0f32; AEC_HIST_LEN],
             delay: 0,
+            pending_delay: 0,
+            pending_votes: 0,
+            res_gain: 1.0,
             chunk_counter: 0,
             mu: 0.25,
             eps: 1e-3,
@@ -379,13 +387,13 @@ impl NlmsAec {
     }
 
     /// Update coarse delay estimate via downsampled cross-correlation over `0..MAX_DELAY_SAMPLES`.
+    /// Uses 3-vote hysteresis (after initial lock) so random noise never resets weights or flickers.
     fn update_delay(&mut self) {
         let len = self.ref_hist.len();
         let corr_win = 960.min(len - MAX_DELAY_SAMPLES);
         let mic_start = len - corr_win;
         let mut best_lag = self.delay;
         let mut best_score = 0.0f32;
-        // Stride-4 coarse search over lag & samples keeps CPU cost negligible (<0.1 ms).
         for lag in (0..=MAX_DELAY_SAMPLES).step_by(8) {
             let ref_start = mic_start - lag;
             let mut dot = 0.0f32;
@@ -398,10 +406,31 @@ impl NlmsAec {
                 best_lag = lag;
             }
         }
-        // Only jump delay if correlation clearly changed (avoids weight thrashing).
-        if best_score > 0.02 && best_lag.abs_diff(self.delay) >= 16 {
+        if best_score <= 0.025 {
+            self.pending_votes = 0;
+            return;
+        }
+        if best_lag.abs_diff(self.delay) < 24 {
+            self.pending_votes = 0;
+            return;
+        }
+        // First lock adapts immediately; subsequent shifts need 3 consistent votes (~480 ms).
+        if self.delay == 0 {
             self.delay = best_lag;
             self.weights.fill(0.0);
+            self.pending_votes = 0;
+            return;
+        }
+        if best_lag.abs_diff(self.pending_delay) <= 16 {
+            self.pending_votes = self.pending_votes.saturating_add(1);
+            if self.pending_votes >= 3 {
+                self.delay = best_lag;
+                self.weights.fill(0.0);
+                self.pending_votes = 0;
+            }
+        } else {
+            self.pending_delay = best_lag;
+            self.pending_votes = 1;
         }
     }
 
@@ -490,12 +519,18 @@ impl NlmsAec {
             mic_i16[i] = (out * 32767.0).round() as i16;
         }
 
-        // Soft residual echo suppressor: when loud speaker plays and NLMS already reduced energy,
-        // lightly damp remaining bleed without cutting clear near-end speech.
+        // Smooth residual echo suppressor envelope (avoids audible step-gain flickering/pumping).
         let err_rms = (err_sq / m as f32).sqrt();
-        if !double_talk && ref_rms > 0.015 && err_rms < mic_rms * 0.65 && err_rms < 0.035 {
+        let target_gain = if !double_talk && ref_rms > 0.015 && err_rms < mic_rms * 0.65 && err_rms < 0.035 {
+            0.25f32
+        } else {
+            1.0f32
+        };
+        if (self.res_gain - 1.0).abs() > 0.002 || (target_gain - 1.0).abs() > 0.002 {
+            let alpha = if target_gain < self.res_gain { 0.012f32 } else { 0.008f32 };
             for s in mic_i16.iter_mut().take(m) {
-                *s = (*s as f32 * 0.25) as i16;
+                self.res_gain += (target_gain - self.res_gain) * alpha;
+                *s = (*s as f32 * self.res_gain).round() as i16;
             }
         }
 

@@ -76,7 +76,7 @@ _VOL_MUTE = re.compile(
     re.I,
 )
 _MEDIA_TOGGLE = re.compile(
-    r"^(?:please\s+)?(?:pause|resume|play\s*/?\s*pause|(?:pause|resume|play|stop)\s+(?:the\s+)?(?:music|song|video|audio|track)|(?:gaana|song|video|music)\s+(?:roko|ruk\s+jao|pause\s+karo|chalao|resume\s+karo))[.!?]*$",
+    r"^(?:please\s+)?(?:pause|resume|play\s*/?\s*pause|(?:pause|resume|stop)\s+(?:the\s+)?(?:music|song|video|audio|track)|(?:gaana|song|video|music)\s+(?:roko|ruk\s+jao|pause\s+karo|chalao|resume\s+karo))[.!?]*$",
     re.I,
 )
 _MEDIA_NEXT = re.compile(

@@ -685,8 +685,10 @@ class Session:
         # dimensions. The privacy mask and observation time can still change.
         payload = bytes(payload)
         previous = self._validated_jpeg
+        thumb_luma = None
         if previous is not None and payload == previous[0]:
-            payload, w, h = previous
+            payload, w, h = previous[0], previous[1], previous[2]
+            thumb_luma = previous[3] if len(previous) > 3 else None
         else:
             try:
                 image = Image.open(BytesIO(payload), formats=["JPEG"])
@@ -697,6 +699,10 @@ class Session:
                     raise ValueError("frame too large")
                 im.load()
                 w, h = im.size
+                # Compute compact 160px grayscale thumbnail once while pixels are already decoded.
+                tw = 160
+                th = max(1, round(h * tw / max(1, w)))
+                thumb_luma = im.convert("L").resize((tw, th))
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
@@ -715,7 +721,7 @@ class Session:
                     work.close()  # no event loop (unit tests)
             return
         if self.cfg.ring_size:
-            self._validated_jpeg = (payload, w, h)
+            self._validated_jpeg = (payload, w, h, thumb_luma)
         prev = self.ring.newest()
         meta = {"client_ts": ts, "display": self.display}
         if self._frame_generation:
@@ -728,6 +734,7 @@ class Session:
                 self.clock.now(),
                 changed=not prev or prev.jpeg != payload,
                 meta=meta,
+                thumb_luma=thumb_luma,
             ),
             seq=seq,
         )
