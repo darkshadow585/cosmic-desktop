@@ -681,7 +681,7 @@ def test_gemini_stt_zero_hallucination_guard_forces_tool_call():
     )
     from freefall.types import ToolSpec
 
-    assert DEFAULT_STT_MODEL == "gemini-3.5-transcribe-live"
+    assert DEFAULT_STT_MODEL == "gemini-transcribe-live-1"
     assert DEFAULT_TEXT_MODEL == "gemini-3.5-flash-lite"
     assert looks_like_action_request("YouTube par Jubin Nautiyal ka song play karo") is True
     assert looks_like_action_request("What is photosynthesis?") is False
@@ -764,4 +764,48 @@ def test_gemini_stt_zero_hallucination_guard_forces_tool_call():
         assert img_parts[0] != "T0xESlBH"
         assert calls[-1]["generationConfig"].get("mediaResolution") == "MEDIA_RESOLUTION_LOW"
 
+        # Stale late tool result after user interruption must NEVER leave an orphan functionResponse (HTTP 400).
+        stale_id = "call_stale_interrupted"
+        b._pending_tool_names.clear()
+        b._history = [{"role": "user", "parts": [{"text": "naya command"}]}]
+        await b.send_tool_result(stale_id, "act", {"ok": True})
+        assert all(
+            "functionResponse" not in p
+            for item in b._history
+            for p in (item.get("parts") or [])
+        )
+
     asyncio.run(run())
+
+
+def test_match_ax_prefers_in_page_ocr_over_browser_tab():
+    """Never click Edge/Chrome top browser tab when clicking an in-page video title."""
+    from freefall.live.resolve import match_ax
+
+    cands = [
+        {
+            "role": "AXTab",
+            "title": "(161) Lyrical: Uska Hi Banana | Arijit Singh - YouTube - Audio playing - Memory usage - 294 MB",
+            "x": 140,
+            "y": 10,
+            "w": 220,
+            "h": 34,
+        },
+        {
+            "role": "ocr",
+            "title": "Uska Hi Banana - Arijit Singh",
+            "x": 380,
+            "y": 310,
+            "w": 290,
+            "h": 28,
+        },
+    ]
+    res = match_ax("Uska Hi Banana", cands)
+    assert res is not None
+    picked, _ = res
+    assert picked["role"] == "ocr"
+    assert picked["y"] == 310
+    # Explicit tab request still selects the tab.
+    res_tab = match_ax("switch to Uska Hi Banana tab", cands)
+    assert res_tab is not None
+    assert res_tab[0]["role"] == "AXTab"

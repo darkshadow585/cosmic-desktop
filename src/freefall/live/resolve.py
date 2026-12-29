@@ -185,6 +185,18 @@ _ADDRESS_BAR_PHRASES = (
     "location bar",
 )
 _ADDRESS_TARGET_WORDS = frozenset({"address", "url", "omnibox", "location", "browser"})
+_TAB_TARGET_WORDS = frozenset({"tab", "tabs", "switch"})
+
+
+def _is_browser_tab(c: dict) -> bool:
+    role = str(c.get("role", "")).lower()
+    y = int(c.get("y", 999))
+    raw = candidate_text(c).lower()
+    if role in {"axtab", "tab", "tabitem"} and y < 72:
+        return True
+    if y < 56 and ("memory usage" in raw or "audio playing" in raw):
+        return True
+    return False
 
 
 def _is_browser_address_bar(c: dict) -> bool:
@@ -236,6 +248,10 @@ def score_candidate(
             s = max(s, 0.95)
         else:
             s *= 0.45
+    # Never hijack in-page video/link clicks with Edge/Chrome top browser tabs (e.g.
+    # "tab 'Uska Hi Banana - YouTube - Audio playing'") unless the user explicitly asked for a tab.
+    if _is_browser_tab(c) and not any(w in _TAB_TARGET_WORDS for w in target_words):
+        s *= 0.42
     if role == "AXStaticText":
         s *= 0.8
     elif role == "ocr":
@@ -489,7 +505,7 @@ class Resolver:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
+    async def find(self, target: str, *, wait_s: float = 0.45) -> Found | None:
         """AX first (retrying briefly: the element may be about to appear),
         then the grounder."""
         t0 = time.perf_counter()

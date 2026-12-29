@@ -24,7 +24,7 @@ from ..providers.gemini_live import DEFAULT_BASE_URL, GeminiLiveSession, LiveSes
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
 
-DEFAULT_STT_MODEL = "gemini-3.5-transcribe-live"
+DEFAULT_STT_MODEL = "gemini-transcribe-live-1"
 DEFAULT_TEXT_MODEL = "gemini-3.5-flash-lite"
 MAX_HISTORY_MESSAGES = 12
 WAKE_FOLLOWUP_S = 6.0
@@ -231,25 +231,90 @@ class GeminiTranscribeTextBackend:
         self._cancel_generation()
         self._start_turn(text)
 
+    @staticmethod
+    def _has_part(item: dict[str, Any], key: str) -> bool:
+        return any(isinstance(p, dict) and key in p for p in (item.get("parts") or ()))
+
+    def _sanitize_history(self) -> None:
+        """Guarantee strict Gemini REST turn invariants so HTTP 400 can never poison a session."""
+        cleaned: list[dict[str, Any]] = []
+        for item in self._history:
+            role = item.get("role")
+            parts = item.get("parts")
+            if role not in ("user", "model") or not isinstance(parts, list) or not parts:
+                continue
+            has_fr = self._has_part(item, "functionResponse")
+            if has_fr:
+                # A functionResponse turn is ONLY valid immediately after a model functionCall turn.
+                if not cleaned or cleaned[-1].get("role") != "model" or not self._has_part(cleaned[-1], "functionCall"):
+                    continue
+                cleaned.append(item)
+                continue
+            if role == "user":
+                # Drop any preceding dangling model functionCall that never received a response.
+                if cleaned and cleaned[-1].get("role") == "model" and self._has_part(cleaned[-1], "functionCall"):
+                    cleaned.pop()
+                if cleaned and cleaned[-1].get("role") == "user":
+                    cleaned[-1] = item
+                else:
+                    cleaned.append(item)
+            else:
+                if not cleaned or cleaned[-1].get("role") != "user":
+                    continue
+                cleaned.append(item)
+        while cleaned and (cleaned[0].get("role") != "user" or self._has_part(cleaned[0], "functionResponse")):
+            cleaned.pop(0)
+        self._history = cleaned[-MAX_HISTORY_MESSAGES:]
+        while self._history and (
+            self._history[0].get("role") != "user" or self._has_part(self._history[0], "functionResponse")
+        ):
+            self._history.pop(0)
+
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
+        # Ignore late results from tool calls whose turn was already interrupted by new user speech.
+        if call_id not in self._pending_tool_names:
+            return
+        resolved_name = name or self._pending_tool_names.get(call_id, "tool")
+        self._pending_tool_names.pop(call_id, None)
         self._tool_ran_this_turn = True
-        parts: list[dict[str, Any]] = [
-            {
-                "functionResponse": {
-                    "name": name or self._pending_tool_names.get(call_id, "tool"),
-                    "response": result if isinstance(result, dict) else {"result": result},
-                }
+        fr_part: dict[str, Any] = {
+            "functionResponse": {
+                "name": resolved_name,
+                "response": result if isinstance(result, dict) else {"result": result},
             }
-        ]
-        # Attach the fresh post-action SoM frame (and strip any stale Turn-1 frame) so
-        # multi-step UI tasks (e.g. open YouTube -> click video #N) immediately see the new screen.
+        }
+        img_part: dict[str, Any] | None = None
         if self._latest_frame is not None and self._frame_dirty:
             self._strip_old_images()
             b64 = base64.b64encode(self._latest_frame.jpeg).decode("ascii")
-            parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
+            img_part = {"inlineData": {"mimeType": "image/jpeg", "data": b64}}
             self._frame_dirty = False
-        self._append_history({"role": "user", "parts": parts})
-        self._pending_tool_names.pop(call_id, None)
+
+        if self._history and self._history[-1].get("role") == "model" and self._has_part(self._history[-1], "functionCall"):
+            parts: list[dict[str, Any]] = [fr_part]
+            if img_part is not None:
+                parts.append(img_part)
+            self._append_history({"role": "user", "parts": parts})
+        elif (
+            len(self._history) >= 2
+            and self._history[-1].get("role") == "user"
+            and self._has_part(self._history[-1], "functionResponse")
+            and self._history[-2].get("role") == "model"
+            and self._has_part(self._history[-2], "functionCall")
+        ):
+            # Merge sibling tool results from the same parallel model turn into one user turn.
+            existing_parts = [p for p in (self._history[-1].get("parts") or []) if "inlineData" not in p]
+            existing_parts.append(fr_part)
+            if img_part is not None:
+                existing_parts.append(img_part)
+            self._history[-1]["parts"] = existing_parts
+        else:
+            # Stale late result with no active preceding functionCall turn: never poison history.
+            return
+
+        # Wait until all sibling tool calls from this batch have reported before asking the LLM.
+        if self._pending_tool_names:
+            return
         self._cancel_generation(emit_interrupt=False)
         self._gen_task = asyncio.create_task(self._generate_sse(force_tool=False), name="gemini-stt-tool-reply")
 
@@ -386,6 +451,10 @@ class GeminiTranscribeTextBackend:
                 await self._events.put(LiveEvent("usage", usage=Usage(in_audio=in_aud, out_text=out_txt)))
 
     async def _generate_sse(self, *, force_tool: bool = False, _retry_503: bool = False) -> None:
+        self._sanitize_history()
+        if not self._history:
+            await self._events.put(LiveEvent("turn_complete"))
+            return
         url = f"{self.base_url}/models/{self.text_model}:streamGenerateContent?alt=sse"
         has_img = any(
             isinstance(p, dict) and "inlineData" in p

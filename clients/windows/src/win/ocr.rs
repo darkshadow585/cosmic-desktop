@@ -24,19 +24,31 @@ pub fn should_augment_with_ocr(
     existing: &[freefall_client_core::protocol::AxElement],
     frame: [u32; 2],
 ) -> bool {
+    let fw = frame[0].max(1) as f64;
     let fh = frame[1].max(1) as f64;
     let mut actionable = 0usize;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for e in existing {
-        if e.enabled == Some(false) || matches!(e.role.as_str(), "text" | "image" | "ocr") {
+        if e.enabled == Some(false)
+            || matches!(
+                e.role.as_str(),
+                "text" | "image" | "ocr" | "pane" | "document" | "group" | "window" | "scroll"
+            )
+        {
+            continue;
+        }
+        let ew = e.w as f64;
+        let eh = e.h as f64;
+        // Giant viewport containers (e.g. Edge/Chrome web canvas or Electron host pane)
+        // must never disguise an unexposed webpage as "covered" by UIA controls.
+        if ew >= fw * 0.70 || eh >= fh * 0.50 {
             continue;
         }
         actionable += 1;
         let y0 = e.y as f64;
-        let eh = e.h as f64;
         let y1 = y0 + eh;
-        if eh > 0.0 && eh < fh * 0.85 {
+        if eh > 0.0 {
             min_y = min_y.min(y0);
             max_y = max_y.max(y1);
         }
@@ -359,6 +371,21 @@ mod tests {
             })
             .collect();
         assert!(should_augment_with_ocr(&chrome, frame));
+
+        // Edge/Chrome top chrome + one giant webpage document/pane container MUST still trigger OCR.
+        let mut chrome_with_pane = chrome.clone();
+        chrome_with_pane.push(AxElement {
+            n: Some(99),
+            role: "pane".into(),
+            title: Some("YouTube".into()),
+            x: 0,
+            y: 95,
+            w: 1280,
+            h: 575,
+            enabled: Some(true),
+            ..Default::default()
+        });
+        assert!(should_augment_with_ocr(&chrome_with_pane, frame));
 
         // 24 buttons spanning y=20..660 (~89% >= 42%)
         let dense: Vec<AxElement> = (0..24)

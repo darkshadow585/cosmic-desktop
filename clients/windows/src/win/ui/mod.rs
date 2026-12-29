@@ -1123,7 +1123,7 @@ fn worker_main(
                                 } else if want_webrtc {
                                     Some("gemini-webrtc:gemini-live-duplex-1".to_string())
                                 } else if !prefs.live_speak && prefs.has_gemini {
-                                    Some("gemini-stt:gemini-3.5-transcribe-live".to_string())
+                                    Some("gemini-stt:gemini-transcribe-live-1".to_string())
                                 } else {
                                     None
                                 };
@@ -2897,7 +2897,7 @@ fn launch_brain_and_session(
     let colab_grounder = if !prefs.colab_url.is_empty() && prefs.colab_use_grounder {
         format!("openai-compatible:{}", prefs.colab_model)
     } else if prefs.has_gemini && !local_only {
-        "gemini:gemini-3.5-flash-lite".into()
+        "gemini:gemini-3.1-flash-lite".into()
     } else {
         String::new()
     };
