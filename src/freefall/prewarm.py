@@ -858,6 +858,15 @@ class PreWarmState:
             if want_domain and tgt.domain and tgt.domain.lower() == want_domain:
                 return True
             if tgt.domain and tgt.domain.lower() in raw:
+                from urllib.parse import urlsplit
+
+                r_parts = urlsplit(raw if "://" in raw else f"https://{raw}")
+                t_parts = urlsplit(tgt.target.lower())
+                r_path = (r_parts.path or "").strip("/")
+                t_path = (t_parts.path or "").strip("/")
+                # A bare homepage pre-warm (e.g. youtube.com) must NEVER swallow a deeper search/watch URL.
+                if (r_path and r_path != t_path) or (r_parts.query and r_parts.query != t_parts.query):
+                    continue
                 return True
         return False
 

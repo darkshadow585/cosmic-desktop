@@ -38,6 +38,7 @@ from ..types import Frame, ToolSpec
 from ..user_profile import UserProfile
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
+from .som import SoMIndex, SoMSnapshot, parse_som_number
 
 LIVE_PROMPT = f"""You are Freefall, a smart live voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
@@ -57,9 +58,10 @@ Tools:
     open "App or URL"  cdp_navigate "https://..."  cdp_click "label"  cdp_type "field" "text"
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
-  To open Notepad with a NEW story/note/draft FAST (instant, zero typing delay, never overwriting existing text): ALWAYS pass open "Notepad" followed by type "full text" in the same act([...]) call — Freefall creates a brand-new file natively and launches Notepad immediately. Never type a new story directly onto existing Notepad text unless asked to append.
-  Trust tool results over stale 1 fps video frames: when act returns ok=true (or fast-path: ...), the action/typing already ran. Do NOT apologize or say you failed to type just because the screen frame has not refreshed yet — if unsure, wait a moment and call check(...) first.
-  @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
+  To open Notepad with a NEW story/note/draft FAST (instant, zero typing delay, never overwriting existing text): ALWAYS pass open "Notepad" followed by type "full text" in the same act([...]) call — Freefall creates a brand-new file natively and launches Notepad immediately. When act returns "fast-path: wrote ... Notepad", the file is already written and opened.
+  Fast Web Search (NEVER type into the wrong search bar): When asked to search on YouTube or Google, open the direct search URL in one step — e.g. open "https://www.youtube.com/results?search_query=mix+song" or open "https://www.google.com/search?q=..." — instead of clicking browser bars. When already on YouTube/a site, click its numbered in-page Search input (@#N), NEVER Chrome's "Address and search bar".
+  Numbered Element Clicking (Set-of-Mark, <1 ms cached): Each screen frame has tiny numbered pills (#1, #2, #3...) over interactive elements and a cached [SoM #1..#N] list. ALWAYS prefer click @#N (e.g. click @#14) whenever you see the target's number — numbers stay remembered on the same page for instant repeat clicks! Otherwise use @"short description" or a find ref (@t1). Never write pixel coordinates.
+  Strict Honesty & Verification (CRITICAL): Briefly narrate when starting a search or action (e.g. "YouTube par mix song search kar raha hoon..."), and NEVER claim you opened, searched, or played a requested item until act(...) returns AND its `clicked`, `active_window`, `elements`, or check(...) ACTUALLY confirms the exact requested item! If `clicked` shows a different video/link than requested, honestly say so right away and click the right @#N — never claim the wrong song or page succeeded.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
   Workflow: if the requested app or website is already open on screen (e.g., pre-warmed while the user spoke), do NOT open it again—proceed directly to the next step. NEVER open both `open "Chrome"` and `cdp_navigate` for the same request: use `open "App or URL"` for normal apps and websites in the user's browser; use `cdp_navigate` / `cdp_click` / `cdp_type` ONLY when CDP Browser DOM is already active or the user explicitly asked for CDP / isolated / ad-free / background browsing. For fast 1–3 step visible actions, run act(...) immediately. For long multi-step or waiting jobs (e.g., send a prompt on ChatGPT, wait for image generation, download the image, and save it to a folder), hand the complete ordered workflow to task(op="delegate", text=...) so the background planner executes it end-to-end while you keep conversing live and notify the user when done.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -142,7 +144,7 @@ TOOLS = [
 ]
 
 _VERB = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b")
-REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
+REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|#(\d{1,3})\b|(t\d+)\b)')
 # Lines whose @"target" / @tN become coordinates: pointer actions, and
 # Guide's `point` (it shows a place, never acts), whose target is only the
 # word right after it: `point "instruction"` is text and stays verbatim.
@@ -360,6 +362,8 @@ class LiveAgent:
         self._stop_logged = False
         self._last_uia_digest: str = ""
         self._last_uia_push_t: float = 0.0
+        self.som = SoMIndex()
+        self._last_som_ax_t: float = 0.0
         self._barged: set[str] = set()  # call ids cancelled by a barge-in
         # Set by a spoken "stop" until the user speaks again: the agent's
         # voice is dropped and its tool calls (duplex ones come late) refused.
@@ -546,10 +550,28 @@ class LiveAgent:
                 if img is not None:
                     send, note = self._crop(f, img, box)
                     self.metrics.crops_sent += 1
+            elif not self.backend.prefers_crops:
+                som_snap = await self._refresh_som_for_frame(send, allow_ax_query=True)
+                if som_snap is not None and som_snap.elements:
+                    try:
+                        tagged_jpeg = self.som.annotate_jpeg(send.jpeg, som_snap)
+                        send = Frame(
+                            tagged_jpeg,
+                            send.width,
+                            send.height,
+                            send.t,
+                            seq=send.seq,
+                            meta=dict(send.meta, som_count=len(som_snap.elements)),
+                            thumb_luma=getattr(send, "thumb_luma", None),
+                        )
+                    except Exception:
+                        pass
             if await self.backend.send_frame(send, note):
                 self.metrics.frames_sent += 1
                 last_sent = time.monotonic()
                 prev = thumb
+                if not self.backend.prefers_crops and self.som.current is not None:
+                    await self._maybe_push_uia_context()
 
     def _crop(self, f: Frame, img: Image.Image, box) -> tuple[Frame, str]:
         x0, y0, x1, y1 = box
@@ -812,8 +834,87 @@ class LiveAgent:
         self.refs[key] = found
         return key
 
+    def _window_key(self) -> str:
+        fg_fn = getattr(self.s, "active_fg", None)
+        fg = fg_fn() if callable(fg_fn) else None
+        if fg is None:
+            return ""
+        exe = getattr(fg, "exe", "")
+        title = getattr(fg, "title", "")
+        if not isinstance(exe, str):
+            exe = ""
+        if not isinstance(title, str):
+            title = ""
+        return f"{exe}|{title}"[:160]
+
+    def _window_title(self) -> str:
+        fg_fn = getattr(self.s, "active_fg", None)
+        fg = fg_fn() if callable(fg_fn) else None
+        if fg is None:
+            return ""
+        exe_raw = getattr(fg, "exe", "")
+        title_raw = getattr(fg, "title", "")
+        exe = exe_raw.strip() if isinstance(exe_raw, str) else ""
+        title = title_raw.strip() if isinstance(title_raw, str) else ""
+        if title and exe and exe.lower() not in title.lower():
+            return f"{title} ({exe})"[:140]
+        return (title or exe)[:140]
+
+    async def _refresh_som_for_frame(self, frame: Frame | None, *, allow_ax_query: bool = False) -> SoMSnapshot | None:
+        som = getattr(self, "som", None)
+        if som is None or frame is None:
+            return som.current if som is not None else None
+        cands: list[dict] | None = None
+        els = getattr(self.s, "elements", None)
+        table = getattr(els, "latest", None) if els is not None else None
+        raw_els = getattr(table, "elements", None) if table is not None else None
+        if isinstance(raw_els, dict) and raw_els:
+            cands = [e for e in raw_els.values() if isinstance(e, dict)]
+        elif allow_ax_query and self.resolver is not None and callable(getattr(self.resolver, "ax_query", None)):
+            now = self.s.clock.now()
+            if isinstance(now, (int, float)) and now - getattr(self, "_last_som_ax_t", 0.0) >= 0.45:
+                self._last_som_ax_t = now
+                with suppress(Exception):
+                    async with asyncio.timeout(0.28):
+                        got = await self.resolver.ax_query()
+                        if isinstance(got, list):
+                            cands = [e for e in got if isinstance(e, dict)]
+        if not cands:
+            return som.current
+        return som.build(cands, frame.width, frame.height, window_key=self._window_key())
+
+    def _lookup_som(self, desc: str | None, som_digits: str | None = None) -> Found | None:
+        som = getattr(self, "som", None)
+        if som is None:
+            return None
+        t0 = time.perf_counter()
+        num: int | None = None
+        if som_digits:
+            try:
+                num = int(som_digits)
+            except ValueError:
+                num = None
+        elif desc:
+            num = parse_som_number(desc)
+        if num is None:
+            return None
+        el = som.lookup(num)
+        if el is None:
+            return None
+        return Found(
+            el.cx,
+            el.cy,
+            el.tag(),
+            "som_cache",
+            (time.perf_counter() - t0) * 1000.0,
+            1.0,
+            el.role,
+        )
+
     async def tool_find(self, target: str = "") -> dict:
-        f = await self.resolver.find(target, wait_s=0.35)
+        f = self._lookup_som(target)
+        if f is None:
+            f = await self.resolver.find(target, wait_s=0.35)
         if f is None:
             return {"ok": True, "found": False, "target": target}
         await self.s.emit(
@@ -826,10 +927,17 @@ class LiveAgent:
         return {"ok": True, "found": True, "ref": self._ref(f), "label": f.label, "via": f.via}
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
-        """Replace @"target" / @tN with coordinates. Returns (line, error)."""
+        """Replace @"target" / @#N / @tN with coordinates. Returns (line, error)."""
+        resolved, err, hits = await self._resolve_line_with_hits(line)
+        self._last_resolve_hits = hits
+        return resolved, err
+
+    async def _resolve_line_with_hits(self, line: str) -> tuple[str | None, str | None, list[Found]]:
+        """Replace @"target" / @#N / @tN with coordinates, also returning every resolved Found target."""
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
+        hits: list[Found] = []
         if verb in REF_VERBS and REF.search(resolved):
             parts: list[str] = []
             pos = 0
@@ -839,15 +947,25 @@ class LiveAgent:
                     continue
                 parts.append(resolved[pos : m.start()])
                 desc = m.group(1) or m.group(2)
-                if desc:
-                    f = await self.resolver.find(desc)
+                som_digits = m.group(3)
+                ref_key = m.group(4)
+                if som_digits:
+                    f = self._lookup_som(None, som_digits)
                     if f is None:
-                        return None, f"could not find {desc!r} on screen"
+                        return None, f"number #{som_digits} is not in the current page cache — check the newest numbered frame or describe the element", hits
+                    self._ref(f)
+                elif desc:
+                    f = self._lookup_som(desc)
+                    if f is None:
+                        f = await self.resolver.find(desc)
+                    if f is None:
+                        return None, f"could not find {desc!r} on screen", hits
                     self._ref(f)
                 else:
-                    f = self.refs.get(m.group(3))
+                    f = self.refs.get(ref_key)
                     if f is None:
-                        return None, f"unknown ref {m.group(3)}"
+                        return None, f"unknown ref {ref_key}", hits
+                hits.append(f)
                 parts.append(f"{f.x} {f.y}")
                 pos = m.end()
             parts.append(resolved[pos:])
@@ -855,9 +973,9 @@ class LiveAgent:
         frame = self.s.ring.newest()
         p = parse_line(resolved, width=frame.width if frame else None, height=frame.height if frame else None)
         if isinstance(p, Rejected):
-            return None, f"bad line {line!r}: {p.reason}"
+            return None, f"bad line {line!r}: {p.reason}", hits
         if p is None:
-            return None, f"not a command: {line!r}"
+            return None, f"not a command: {line!r}", hits
         if p.verb in POINTER:
             pts = (
                 [(p.args["x1"], p.args["y1"]), (p.args["x2"], p.args["y2"])]
@@ -869,18 +987,22 @@ class LiveAgent:
                     abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
                 )
                 if not near:
-                    return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
-        return resolved, None
+                    return None, f'{line!r}: use @#N, @"description" or a find ref, not raw coordinates', hits
+        return resolved, None, hits
 
     def _format_compact_uia(self) -> str:
-        """Windows-Use style compact interactive UIA table (<=20 items, ~150 tokens)."""
+        """Compact numbered Set-of-Mark legend (or fallback UIA table) for instant @#N clicking."""
+        som = getattr(self, "som", None)
+        if som is not None and som.current is not None and som.current.elements:
+            return som.legend(som.current, max_chars=950)
         els = getattr(self.s, "elements", None)
         table = getattr(els, "latest", None) if els is not None else None
-        if table is None or not getattr(table, "elements", None):
+        raw_els = getattr(table, "elements", None) if table is not None else None
+        if not isinstance(raw_els, dict) or not raw_els:
             return ""
         items: list[str] = []
         seen: set[str] = set()
-        for c in table.elements.values():
+        for c in raw_els.values():
             if not isinstance(c, dict):
                 continue
             if c.get("w", 0) <= 0 or c.get("h", 0) <= 0:
@@ -903,7 +1025,7 @@ class LiveAgent:
         if backend is None:
             return
         now = self.s.clock.now()
-        if now - getattr(self, "_last_uia_push_t", 0.0) < 2.0:
+        if now - getattr(self, "_last_uia_push_t", 0.0) < 1.8:
             return
         ctx = self._format_compact_uia()
         if not ctx or ctx == getattr(self, "_last_uia_digest", ""):
@@ -911,7 +1033,7 @@ class LiveAgent:
         self._last_uia_digest = ctx
         self._last_uia_push_t = now
         with suppress(Exception):
-            await backend.send_text(ctx[:500])
+            await backend.send_text(ctx[:950])
 
     @staticmethod
     def _try_ufo2_notepad_fastpath(batch: tuple[str, ...], *, fg_is_notepad: bool = False) -> tuple[bool, str, float] | None:
@@ -998,6 +1120,8 @@ class LiveAgent:
                     self.trace.append({"t": round(self.last_act_t, 3), "ufo2_fastpath": msg, "ms": round(ms, 1)})
                     return {"ok": ok, "done": [msg], "note": "File created and opened cleanly in a brand-new Notepad tab."}
         done: list[str] = []
+        clicked_labels: list[str] = []
+        t_act0 = time.perf_counter()
         denials = self.denials
         async with self.act_lock:
             if self.denials != denials:
@@ -1013,9 +1137,12 @@ class LiveAgent:
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
                 for line in batch:
+                    self._last_resolve_hits = []
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    for h in getattr(self, "_last_resolve_hits", ()):
+                        clicked_labels.append(f"{h.label} ({h.via}, {h.ms:.1f}ms)")
                     pw = getattr(self.s, "prewarm", None)
                     if pw is not None:
                         frame = self.s.ring.newest()
@@ -1042,7 +1169,25 @@ class LiveAgent:
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
         await self._maybe_push_uia_context()
-        return {"ok": True, "done": done}
+        res: dict[str, Any] = {"ok": True, "done": done}
+        if clicked_labels:
+            res["clicked"] = clicked_labels
+        after_win = self._window_title()
+        if after_win:
+            res["active_window"] = after_win
+        som_legend = self._format_compact_uia()
+        if som_legend:
+            res["elements"] = som_legend[:750]
+        tel = getattr(self.s, "telemetry", None)
+        if tel is not None:
+            tel.event(
+                "live_act",
+                ms=round((time.perf_counter() - t_act0) * 1000.0, 1),
+                lines=len(batch),
+                clicked=clicked_labels[:4],
+                window=after_win[:100],
+            )
+        return res
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's
@@ -1057,10 +1202,17 @@ class LiveAgent:
             line = line.strip()
             while m := REF.search(line):
                 desc = m.group(1) or m.group(2)
-                f = await self.resolver.find(desc) if desc else self.refs.get(m.group(3))
+                som_digits = m.group(3)
+                ref_key = m.group(4)
+                if som_digits:
+                    f = self._lookup_som(None, som_digits)
+                elif desc:
+                    f = self._lookup_som(desc) or await self.resolver.find(desc)
+                else:
+                    f = self.refs.get(ref_key)
                 if f is None:
-                    return {"ok": False, "error": f"could not find {desc or m.group(3)!r} on screen"}
-                if desc:
+                    return {"ok": False, "error": f"could not find {desc or som_digits or ref_key!r} on screen"}
+                if desc or som_digits:
                     self._ref(f)
                 line = line[: m.start()] + f"{f.x} {f.y}" + line[m.end() :]
             p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
@@ -1184,6 +1336,11 @@ class LiveAgent:
             "usage": json.loads(json.dumps(m.usage.__dict__)),
             "cost_usd": round(m.usage.cost(self.backend.model) + mins * PER_MINUTE.get(self.backend.model, 0.0), 5),
             "resolver": dict(self.resolver.stats),
+            "som": (
+                {"hits": self.som.hits, "builds": self.som.builds, "reused": self.som.reused}
+                if getattr(self, "som", None) is not None
+                else {"hits": 0, "builds": 0, "reused": 0}
+            ),
             "decisions": m.decisions,
             "interrupts": m.interrupts,
             "errors": m.errors[-5:],

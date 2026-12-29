@@ -2380,21 +2380,31 @@ fn worker_main(
 
         // 4. Stream captured audio chunks while talking (Live Duplex, PTT, or continuous VAD).
         while let Ok(mut chunk) = audio_rx.try_recv() {
+            let mut media_echo_only = false;
             if let Some(lb) = loopback.as_ref()
                 && lb.reference().is_active()
             {
                 let ref_slice = lb.reference().drain_aligned(chunk.samples.len());
-                chunk.rms_level = aec.process(&mut chunk.samples, &ref_slice);
+                let aec_out = aec.process_detailed(&mut chunk.samples, &ref_slice);
+                chunk.rms_level = aec_out.rms_level;
+                media_echo_only = aec_out.speaker_active && !aec_out.near_end_speech;
             }
-            rt.mic_level = chunk.rms_level;
-            let _ = ui_tx.send(WorkerToUi::MicLevel(chunk.rms_level));
+            rt.mic_level = if media_echo_only { 0.0 } else { chunk.rms_level };
+            let _ = ui_tx.send(WorkerToUi::MicLevel(rt.mic_level));
             if rt.live_active {
                 let guarded = echo_guard.as_ref().is_some_and(EchoGuard::is_active);
                 if rt.live_agent_speaking != guarded {
                     rt.live_agent_speaking = guarded;
                     emit_snap(&ui_tx, &prefs, &rt, is_speaking(&listening_flag), cached_apps(&apps_cache), &skills_cache, &app_notes_cache, &profile_cache);
                 }
-                let step = live_gate.feed(chunk.samples, chunk.rms_level, guarded, prefs.token_saver, ptt_held);
+                let step = live_gate.feed_with_media(
+                    chunk.samples,
+                    chunk.rms_level,
+                    guarded,
+                    media_echo_only,
+                    prefs.token_saver,
+                    ptt_held,
+                );
                 if step.trigger_barge_in
                     && let Some(sp) = speaker.as_ref()
                 {
@@ -2616,21 +2626,31 @@ fn worker_main(
                 if last_frame.elapsed() >= Duration::from_millis(200) {
                     // Prioritize queued mic PCM ahead of D3D11/WIC frame capture.
                     while let Ok(mut chunk) = audio_rx.try_recv() {
+                        let mut media_echo_only = false;
                         if let Some(lb) = loopback.as_ref()
                             && lb.reference().is_active()
                         {
                             let ref_slice = lb.reference().drain_aligned(chunk.samples.len());
-                            chunk.rms_level = aec.process(&mut chunk.samples, &ref_slice);
+                            let aec_out = aec.process_detailed(&mut chunk.samples, &ref_slice);
+                            chunk.rms_level = aec_out.rms_level;
+                            media_echo_only = aec_out.speaker_active && !aec_out.near_end_speech;
                         }
-                        rt.mic_level = chunk.rms_level;
-                        let _ = ui_tx.send(WorkerToUi::MicLevel(chunk.rms_level));
+                        rt.mic_level = if media_echo_only { 0.0 } else { chunk.rms_level };
+                        let _ = ui_tx.send(WorkerToUi::MicLevel(rt.mic_level));
                         if rt.live_active {
                             let guarded = echo_guard.as_ref().is_some_and(EchoGuard::is_active);
                             if rt.live_agent_speaking != guarded {
                                 rt.live_agent_speaking = guarded;
                                 emit_snap(&ui_tx, &prefs, &rt, is_speaking(&listening_flag), cached_apps(&apps_cache), &skills_cache, &app_notes_cache, &profile_cache);
                             }
-                            let step = live_gate.feed(chunk.samples, chunk.rms_level, guarded, prefs.token_saver, ptt_held);
+                            let step = live_gate.feed_with_media(
+                                chunk.samples,
+                                chunk.rms_level,
+                                guarded,
+                                media_echo_only,
+                                prefs.token_saver,
+                                ptt_held,
+                            );
                             if step.trigger_barge_in
                                 && let Some(sp) = speaker.as_ref()
                             {

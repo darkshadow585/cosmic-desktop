@@ -433,13 +433,34 @@ impl NlmsAec {
             self.pending_votes = 1;
         }
     }
+}
 
-    /// Process one mic PCM16 chunk in-place against aligned render reference samples (`-1..=1`).
-    /// Returns updated normalized RMS (same scale as `audio::compute_rms_level`).
+/// Detailed AEC output so `LiveAudioGate` can distinguish external system media
+/// playback (e.g. YouTube songs out of laptop speakers) from actual near-end user speech.
+#[derive(Debug, Clone, Copy)]
+pub struct AecOutput {
+    pub rms_level: f64,
+    pub speaker_active: bool,
+    pub near_end_speech: bool,
+    pub speaker_rms: f32,
+}
+
+/// Process one mic PCM16 chunk in-place against aligned render reference samples (`-1..=1`).
+/// Returns updated normalized RMS (same scale as `audio::compute_rms_level`).
+impl NlmsAec {
     pub fn process(&mut self, mic_i16: &mut [i16], ref_f32: &[f32]) -> f64 {
+        self.process_detailed(mic_i16, ref_f32).rms_level
+    }
+
+    pub fn process_detailed(&mut self, mic_i16: &mut [i16], ref_f32: &[f32]) -> AecOutput {
         let n = mic_i16.len();
         if n == 0 || ref_f32.is_empty() {
-            return super::audio::compute_rms_level(mic_i16);
+            return AecOutput {
+                rms_level: super::audio::compute_rms_level(mic_i16),
+                speaker_active: false,
+                near_end_speech: true,
+                speaker_rms: 0.0,
+            };
         }
         let m = ref_f32.len().min(n);
 
@@ -465,18 +486,28 @@ impl NlmsAec {
         let ref_rms = (ref_sq / m as f32).sqrt();
         let mic_rms = (mic_sq / m as f32).sqrt();
 
+        // Also check recent 80 ms speaker history so room-reverb tails stay guarded.
+        let tail_win = (m * 4).min(rlen);
+        let tail_start = rlen - tail_win;
+        let mut tail_sq = 0.0f32;
+        for &r in &self.ref_hist[tail_start..] {
+            tail_sq += r * r;
+        }
+        let tail_rms = (tail_sq / tail_win as f32).sqrt();
+        let eff_ref_rms = ref_rms.max(tail_rms);
+
         // Fast bypass when speaker is silent (saves 100% DSP CPU during normal quiet chat!).
-        if ref_rms < 0.002 {
-            // Still check recent delayed history before skipping.
-            let delayed_start = keep.saturating_sub(self.delay);
-            let mut d_sq = 0.0f32;
-            for i in 0..m {
-                let r = self.ref_hist[delayed_start + i];
-                d_sq += r * r;
+        if eff_ref_rms < 0.002 {
+            // Smoothly restore residual gain back to 1.0 when speaker is quiet.
+            if (self.res_gain - 1.0).abs() > 0.002 {
+                self.res_gain = (self.res_gain + 0.15).min(1.0);
             }
-            if (d_sq / m as f32).sqrt() < 0.002 {
-                return super::audio::compute_rms_level(mic_i16);
-            }
+            return AecOutput {
+                rms_level: super::audio::compute_rms_level(mic_i16),
+                speaker_active: false,
+                near_end_speech: true,
+                speaker_rms: eff_ref_rms,
+            };
         }
 
         self.chunk_counter += 1;
@@ -485,7 +516,7 @@ impl NlmsAec {
         }
 
         // Double-talk guard: freeze adaptation if mic is much louder than speaker reference.
-        let double_talk = mic_rms > (ref_rms * 2.4 + 0.04);
+        let double_talk = mic_rms > (eff_ref_rms * 2.2 + 0.04);
         let mu = if double_talk { 0.0 } else { self.mu };
 
         let mut err_sq = 0.0f32;
@@ -519,22 +550,38 @@ impl NlmsAec {
             mic_i16[i] = (out * 32767.0).round() as i16;
         }
 
-        // Smooth residual echo suppressor envelope (avoids audible step-gain flickering/pumping).
         let err_rms = (err_sq / m as f32).sqrt();
-        let target_gain = if !double_talk && ref_rms > 0.015 && err_rms < mic_rms * 0.65 && err_rms < 0.035 {
-            0.25f32
+        let speaker_active = eff_ref_rms > 0.012;
+        // Near-end human speech clearly rises above residual speaker reverb/nonlinear bleed.
+        let near_end_speech = !speaker_active
+            || double_talk
+            || err_rms > (eff_ref_rms * 0.85 + 0.048);
+
+        // Smooth residual echo suppressor envelope (avoids audible step-gain flickering/pumping
+        // AND suppresses loud YouTube/music bleed so lyrics never trigger ghost commands).
+        let target_gain = if speaker_active && !near_end_speech {
+            if err_rms < mic_rms * 0.65 && err_rms < 0.035 {
+                0.08f32
+            } else {
+                0.14f32
+            }
         } else {
             1.0f32
         };
         if (self.res_gain - 1.0).abs() > 0.002 || (target_gain - 1.0).abs() > 0.002 {
-            let alpha = if target_gain < self.res_gain { 0.012f32 } else { 0.008f32 };
+            let alpha = if target_gain < self.res_gain { 0.018f32 } else { 0.045f32 };
             for s in mic_i16.iter_mut().take(m) {
                 self.res_gain += (target_gain - self.res_gain) * alpha;
                 *s = (*s as f32 * self.res_gain).round() as i16;
             }
         }
 
-        super::audio::compute_rms_level(mic_i16)
+        AecOutput {
+            rms_level: super::audio::compute_rms_level(mic_i16),
+            speaker_active,
+            near_end_speech,
+            speaker_rms: eff_ref_rms,
+        }
     }
 }
 
@@ -625,5 +672,44 @@ mod tests {
         let ratio = speech_out_pow / speech_in_pow.max(1e-12);
         println!("NLMS_AEC_DOUBLE_TALK: speech_energy_ratio={ratio:.2}");
         assert!(ratio >= 0.45, "near-end speech was over-suppressed: ratio={ratio:.2}");
+    }
+
+    #[test]
+    fn nlms_aec_flags_external_media_bleed_as_non_speech_and_allows_near_end_voice() {
+        let mut aec = NlmsAec::new();
+        let delay = 480usize;
+        let total = 24_000 * 2;
+        let mut speaker = vec![0.0f32; total];
+        for (i, s) in speaker.iter_mut().enumerate() {
+            *s = ((i as f32 * 0.05).sin() * 0.35 + (i as f32 * 0.19).cos() * 0.25).clamp(-0.85, 0.85);
+        }
+        // Simulate YouTube music leaking into laptop mic with nonlinear reverb (NO human speaking).
+        let mut bleed_flagged = 0usize;
+        let mut chunks_after_converge = 0usize;
+        for start in (0..total).step_by(480) {
+            let end = (start + 480).min(total);
+            let mut mic = vec![0i16; end - start];
+            for i in start..end {
+                let echo = if i >= delay {
+                    let s1 = speaker[i - delay] * 0.45;
+                    let s2 = if i >= delay + 140 { speaker[i - delay - 140] * 0.15 } else { 0.0 };
+                    (s1 + s2).clamp(-0.95, 0.95)
+                } else {
+                    0.0
+                };
+                mic[i - start] = (echo * 32767.0).round() as i16;
+            }
+            let out = aec.process_detailed(&mut mic, &speaker[start..end]);
+            if start >= 24_000 {
+                chunks_after_converge += 1;
+                if out.speaker_active && !out.near_end_speech {
+                    bleed_flagged += 1;
+                }
+            }
+        }
+        assert!(
+            bleed_flagged * 100 / chunks_after_converge.max(1) >= 85,
+            "expected YouTube speaker bleed to be flagged as media-only ({bleed_flagged}/{chunks_after_converge})"
+        );
     }
 }

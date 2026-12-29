@@ -2436,6 +2436,7 @@ pub struct LiveAudioGate {
     in_speech: bool,
     silent_chunks: usize,
     barge_streak: usize,
+    media_hold_chunks: usize,
 }
 
 impl Default for LiveAudioGate {
@@ -2446,6 +2447,7 @@ impl Default for LiveAudioGate {
             in_speech: false,
             silent_chunks: 0,
             barge_streak: 0,
+            media_hold_chunks: 0,
         }
     }
 }
@@ -2456,6 +2458,7 @@ impl LiveAudioGate {
         self.in_speech = false;
         self.silent_chunks = 0;
         self.barge_streak = 0;
+        self.media_hold_chunks = 0;
     }
 
     pub fn feed(
@@ -2466,8 +2469,24 @@ impl LiveAudioGate {
         token_saver: bool,
         ptt_held: bool,
     ) -> LiveGateStep {
+        self.feed_with_media(samples, rms, echo_guarded, false, token_saver, ptt_held)
+    }
+
+    /// Gate Live mic audio, suppressing BOTH Cosmic's own TTS echo (`echo_guarded`)
+    /// AND external system media playback bleed (`media_echo_only`, e.g. YouTube songs
+    /// coming out of laptop speakers when no near-end human voice is detected).
+    pub fn feed_with_media(
+        &mut self,
+        samples: Vec<i16>,
+        rms: f64,
+        echo_guarded: bool,
+        media_echo_only: bool,
+        token_saver: bool,
+        ptt_held: bool,
+    ) -> LiveGateStep {
         if ptt_held {
             self.barge_streak = 0;
+            self.media_hold_chunks = 0;
             self.in_speech = true;
             self.silent_chunks = 0;
             return LiveGateStep {
@@ -2495,6 +2514,29 @@ impl LiveAudioGate {
                 forward: Vec::new(),
                 trigger_barge_in: false,
             };
+        }
+
+        // External system media (YouTube/Spotify/etc.) playing on speakers without near-end
+        // human speech: drop leaked song audio so lyrics never trigger ghost commands!
+        if media_echo_only {
+            self.media_hold_chunks = 10; // ~200 ms reverb hangover
+            self.in_speech = false;
+            self.silent_chunks = 0;
+            self.pre_roll.clear();
+            self.barge_streak = 0;
+            return LiveGateStep {
+                forward: Vec::new(),
+                trigger_barge_in: false,
+            };
+        }
+        if self.media_hold_chunks > 0 {
+            self.media_hold_chunks -= 1;
+            if rms < 0.14 {
+                return LiveGateStep {
+                    forward: Vec::new(),
+                    trigger_barge_in: false,
+                };
+            }
         }
 
         self.barge_streak = 0;
@@ -2720,6 +2762,14 @@ mod liquid_aura_tests {
         let act2: JsAction =
             serde_json::from_str(r#"{"type":"webrtc_stats","rtt_ms":142,"peer_connected":true}"#).unwrap();
         assert!(matches!(act2, JsAction::WebrtcStats { rtt_ms: Some(142), peer_connected: true }));
+
+        // Verify LiveAudioGate drops leaked YouTube/system-media speaker bleed so lyrics never trigger ghost searches.
+        let mut gate = LiveAudioGate::default();
+        let bleed = gate.feed_with_media(vec![2000; 480], 0.18, false, true, true, false);
+        assert!(bleed.forward.is_empty(), "media bleed must not forward to Live cloud");
+        // Clear near-end human speech passes immediately once media_echo_only is false.
+        let speech = gate.feed_with_media(vec![9000; 480], 0.35, false, false, true, false);
+        assert!(!speech.forward.is_empty(), "real user speech must still forward");
     }
 
     #[test]

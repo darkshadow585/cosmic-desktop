@@ -60,7 +60,7 @@ UI_SYNONYMS: dict[str, tuple[str, ...]] = {
     "url": ("address", "search", "location", "omnibox", "link"),
     "address": ("url", "search", "location"),
     "find": ("search", "lookup", "filter", "khoj"),
-    "search": ("find", "address", "lookup", "khoj"),
+    "search": ("find", "lookup", "khoj"),
     "khoj": ("search", "find"),
     "khojo": ("search", "find"),
     "submit": ("search", "send", "go", "ok", "apply", "done", "enter", "save"),
@@ -175,7 +175,33 @@ def _word_matches_set(w: str, cw: set[str]) -> float:
     return 0.0
 
 
-def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) -> float:
+_ADDRESS_BAR_PHRASES = (
+    "address and search bar",
+    "address bar",
+    "omnibox",
+    "url bar",
+    "location bar",
+)
+_ADDRESS_TARGET_WORDS = frozenset({"address", "url", "omnibox", "location", "browser"})
+
+
+def _is_browser_address_bar(c: dict) -> bool:
+    raw = candidate_text(c).lower()
+    if any(p in raw for p in _ADDRESS_BAR_PHRASES):
+        return True
+    role = c.get("role", "")
+    if role in TEXT_ROLES and int(c.get("y", 999)) < 85 and ("address" in raw or "url" in raw):
+        return True
+    return False
+
+
+def score_candidate(
+    target_words: list[str],
+    roles: set[str] | None,
+    c: dict,
+    *,
+    allow_address_bar: bool | None = None,
+) -> float:
     raw_text = candidate_text(c).lower()
     cw = set(words(raw_text))
     if not target_words:
@@ -193,6 +219,18 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict) ->
             s = s + 0.3
         else:
             s = s * 0.5
+    # Never hijack in-page "Search" boxes (YouTube/Google/Docs) with Chrome's top "Address and search bar"
+    # unless the target explicitly asks for address/url/omnibox.
+    wants_addr = (
+        allow_address_bar
+        if allow_address_bar is not None
+        else any(w in _ADDRESS_TARGET_WORDS for w in target_words)
+    )
+    if _is_browser_address_bar(c):
+        if wants_addr:
+            s = max(s, 0.95)
+        else:
+            s *= 0.45
     if role == "AXStaticText":
         s *= 0.8
     elif role not in INTERACTIVE:
@@ -206,12 +244,13 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     """Best AX candidate for a description, with ordinals ("second result")."""
     toks = words(target)
     ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
+    wants_addr = any(w in _ADDRESS_TARGET_WORDS for w in toks)
     roles: set[str] | None = None
     for t in toks:
         if t in ROLE_WORDS:
             roles = (roles or set()) | ROLE_WORDS[t]
     content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
-    scored = [(score_candidate(content, roles, c), c) for c in candidates]
+    scored = [(score_candidate(content, roles, c, allow_address_bar=wants_addr), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
     if not scored:
         return None
@@ -366,9 +405,28 @@ class Resolver:
     async def _choose(self, target: str, cands: list[dict]) -> dict | None:
         from ..decide.base import Question
 
-        usable = [c for c in cands if c.get("w", 0) > 0 and c.get("h", 0) > 0][: self.max_choices]
-        if not usable:
+        valid = [c for c in cands if c.get("w", 0) > 0 and c.get("h", 0) > 0]
+        if not valid:
             return None
+        # Rank candidates by lexical relevance + in-page priority BEFORE slicing to max_choices,
+        # so 40+ browser tabs/toolbar buttons never crowd out YouTube/web content links!
+        toks = words(target)
+        roles: set[str] | None = None
+        for t in toks:
+            if t in ROLE_WORDS:
+                roles = (roles or set()) | ROLE_WORDS[t]
+        content = [t for t in toks if t not in STOP and t not in ORDINALS and t not in ROLE_WORDS]
+        want_chrome = any(w in _ADDRESS_TARGET_WORDS or w in {"tab", "back", "forward", "reload", "bookmark"} for w in toks)
+        ranked = sorted(
+            valid,
+            key=lambda c: (
+                score_candidate(content, roles, c),
+                1 if (want_chrome or int(c.get("y", 0)) >= 88) else 0,
+                1 if c.get("role", "") in (TEXT_ROLES | BUTTON_ROLES) else 0,
+            ),
+            reverse=True,
+        )
+        usable = ranked[: max(self.max_choices, 60)]
         # Reading order, numbered, so "second" and "below X" are answerable.
         usable.sort(key=lambda c: (round(c.get("y", 0) / 8), c.get("x", 0)))
         options = [
