@@ -820,11 +820,12 @@ def test_som_caches_youtube_sidebar_songs_and_stt_send_context_is_silent():
 
     som = SoMIndex()
     cands = [
-        {"role": "AXTab", "title": "Tum Hi Ho - YouTube - Audio playing", "x": 100, "y": 10, "w": 220, "h": 30},
-        {"role": "ocr", "title": "Kesariya - Brahmastra | Arijit Singh", "x": 920, "y": 160, "w": 310, "h": 28},
-        {"role": "ocr", "title": "Channa Mereya - Ae Dil Hai Mushkil", "x": 920, "y": 240, "w": 310, "h": 28},
+        {"role": "tab", "title": "Tum Hi Ho - YouTube - Audio playing", "x": 100, "y": 10, "w": 220, "h": 30},
+        {"role": "edit", "title": "Search", "x": 380, "y": 96, "w": 420, "h": 34},
+        {"role": "link", "title": "Kesariya - Brahmastra | Arijit Singh", "x": 920, "y": 160, "w": 310, "h": 28},
+        {"role": "link", "title": "Channa Mereya - Ae Dil Hai Mushkil", "x": 920, "y": 240, "w": 310, "h": 28},
         {"role": "ocr", "title": "Agar Tum Saath Ho - Tamasha", "x": 920, "y": 320, "w": 310, "h": 28},
-        {"role": "ocr", "title": "Raabta - Agent Vinod", "x": 920, "y": 400, "w": 310, "h": 28},
+        {"role": "button", "title": "Raabta - Agent Vinod", "x": 920, "y": 400, "w": 310, "h": 28},
     ]
     snap = som.build(cands, 1280, 720, window_key="msedge:Tum Hi Ho - YouTube")
     assert snap is not None

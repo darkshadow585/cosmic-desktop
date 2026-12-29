@@ -25,7 +25,20 @@ from ..providers.base import Message
 from ..providers.fallback import CircuitBreaker
 from ..types import Frame
 
-TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
+TEXT_ROLES = {
+    "AXTextField",
+    "AXTextArea",
+    "AXSearchField",
+    "AXComboBox",
+    # Windows UIA lowercase control roles (clients/windows/src/uia.rs)
+    "edit",
+    "textbox",
+    "text_field",
+    "search",
+    "searchbox",
+    "combobox",
+    "combo",
+}
 BUTTON_ROLES = {
     "AXButton",
     "AXMenuButton",
@@ -35,6 +48,19 @@ BUTTON_ROLES = {
     "AXRadioButton",
     "AXTab",
     "AXMenuItem",
+    # Windows UIA lowercase control roles
+    "button",
+    "splitbutton",
+    "hyperlink",
+    "link",
+    "checkbox",
+    "radio",
+    "radiobutton",
+    "tab",
+    "tabitem",
+    "menuitem",
+    "listitem",
+    "treeitem",
 }
 ROLE_WORDS: dict[str, set[str]] = {
     "field": TEXT_ROLES,
@@ -132,7 +158,24 @@ STOP = {
 INTERACTIVE = (
     TEXT_ROLES
     | BUTTON_ROLES
-    | {"AXCell", "AXRow", "AXMenuBarItem", "AXDisclosureTriangle", "AXImage", "AXStaticText", "ocr"}
+    | {
+        "AXCell",
+        "AXRow",
+        "AXMenuBarItem",
+        "AXDisclosureTriangle",
+        "AXImage",
+        "AXStaticText",
+        "ocr",
+        # Windows UIA lowercase passive/grid roles
+        "cell",
+        "row",
+        "dataitem",
+        "image",
+        "text",
+        "slider",
+        "switch",
+        "toggle",
+    }
 )
 
 
