@@ -482,7 +482,7 @@ fn run_playback_thread(
     };
 
     loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(12)) {
+        match rx.recv_timeout(std::time::Duration::from_millis(15)) {
             Ok(SpeakerCmd::Play(pcm)) => {
                 reap_done(&mut in_flight);
                 let aligned = pcm.len() & !1;
@@ -493,7 +493,7 @@ fn run_playback_thread(
                     pending_since = Some(Instant::now());
                 }
                 pending.extend_from_slice(&pcm[..aligned]);
-                let target_bytes = if in_flight.is_empty() { 4800 } else { 2400 }; // 100ms start, 50ms steady (prevents choppy underruns)
+                let target_bytes = if in_flight.is_empty() { 7680 } else { 3840 }; // 160ms start, 80ms steady (absorbs WS jitter cleanly)
                 if pending.len() >= target_bytes {
                     write_pending(&mut in_flight, &mut pending, &mut pending_since);
                 }
@@ -507,7 +507,7 @@ fn run_playback_thread(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 reap_done(&mut in_flight);
                 if !pending.is_empty()
-                    && pending_since.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(35))
+                    && pending_since.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(65))
                 {
                     write_pending(&mut in_flight, &mut pending, &mut pending_since);
                 }

@@ -877,14 +877,20 @@ class LiveAgent:
             await backend.send_text(ctx[:500])
 
     @staticmethod
-    def _try_ufo2_notepad_fastpath(batch: tuple[str, ...]) -> tuple[bool, str, float] | None:
-        """UFO2-style native GUI->File fast-path: write text directly & open Notepad (<50 ms)."""
-        if sys.platform != "win32" or len(batch) < 2:
+    def _try_ufo2_notepad_fastpath(batch: tuple[str, ...], *, fg_is_notepad: bool = False) -> tuple[bool, str, float] | None:
+        """UFO2-style native GUI->File fast-path: write text directly & open a NEW Notepad tab (<50 ms).
+
+        Also handles single-line `type "..."` when Notepad was just pre-warmed into the
+        foreground so a new story never overwrites/appends onto an old restored tab.
+        """
+        if sys.platform != "win32" or not batch:
             return None
-        if "notepad" not in " ".join(batch).lower():
+        if len(batch) < 2 and not fg_is_notepad:
+            return None
+        if not fg_is_notepad and "notepad" not in " ".join(batch).lower():
             return None
         type_texts: list[str] = []
-        saw_notepad_open = False
+        saw_notepad_open = fg_is_notepad
         for raw in batch:
             line = raw.strip()
             low = line.lower()
@@ -911,6 +917,10 @@ class LiveAgent:
             return None
         if not (saw_notepad_open and type_texts):
             return None
+        body = "\n".join(type_texts)
+        # On a bare foreground-Notepad type (no explicit open/ctrl+n), skip tiny edits (<20 chars).
+        if len(batch) == 1 and fg_is_notepad and len(body.strip()) < 20:
+            return None
         import subprocess
         from datetime import datetime
         from pathlib import Path
@@ -918,9 +928,8 @@ class LiveAgent:
         t0 = time.perf_counter()
         notes_dir = Path.home() / "Documents" / "CosmicNotes"
         notes_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:19]
         note_path = notes_dir / f"note-{stamp}.txt"
-        body = "\n".join(type_texts)
         note_path.write_text(body, encoding="utf-8")
         subprocess.Popen(["notepad.exe", str(note_path)], close_fds=True)
         ms = (time.perf_counter() - t0) * 1000.0
@@ -942,7 +951,10 @@ class LiveAgent:
         if getattr(self.s, "mode", None) in ("drive", "background") and not getattr(cfg, "dry_run", False):
             # Only trigger on real desktop sessions (never dry-run / unit-test fakes with non-real sessions).
             if hasattr(self.s, "ring") and getattr(self.s, "owner", False):
-                fp = self._try_ufo2_notepad_fastpath(batch)
+                fg_fn = getattr(self.s, "active_fg", None)
+                fg = fg_fn() if callable(fg_fn) else None
+                fg_is_notepad = bool(fg is not None and "notepad" in f"{getattr(fg, 'exe', '')} {getattr(fg, 'title', '')}".lower())
+                fp = self._try_ufo2_notepad_fastpath(batch, fg_is_notepad=fg_is_notepad)
                 if fp is not None:
                     ok, msg, ms = fp
                     self.last_act_t = self.s.clock.now()
