@@ -1012,6 +1012,17 @@ async def _run_async(args, cfg: Config) -> int:
     from .act.ax import element_chain
     from .act.focus import make_front_app
 
+    drive_elements = None
+    if sys.platform == "win32" and live:
+        try:
+            from .win_uia_drive import WindowsDriveElementStore
+
+            cand_store = WindowsDriveElementStore((display.x, display.y, display.width_pt, display.height_pt))
+            if cand_store.available:
+                drive_elements = cand_store
+        except Exception:
+            drive_elements = None
+
     brain = Brain(
         provider=provider,
         decider=decider,
@@ -1024,6 +1035,7 @@ async def _run_async(args, cfg: Config) -> int:
         killswitch=killswitch,
         printer=out,
         cursor=cursor_position,
+        elements=drive_elements,
         ax_chain=None if sys.platform == "win32" else element_chain,
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
@@ -1114,6 +1126,8 @@ async def _run_async(args, cfg: Config) -> int:
     finally:
         executor.release_all()
         capturer.stop()
+        if drive_elements is not None:
+            drive_elements.close()
         if monitor:
             monitor.stop()
         if voice_task:

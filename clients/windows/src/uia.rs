@@ -69,6 +69,8 @@ pub mod property {
     /// Windows 10 1809 and later; added to the cache request when the
     /// system knows it (an older one refuses the id).
     pub const IS_DIALOG: i32 = 30174;
+    /// UIA_IsOffscreenPropertyId: true for hidden/collapsed drawer items.
+    pub const IS_OFFSCREEN: i32 = 30022;
 
     pub const CACHED: [i32; 8] = [
         BOUNDING_RECTANGLE,
@@ -149,7 +151,13 @@ pub struct UiaElement {
     pub is_dialog: bool,
     /// UIA_WindowIsModalPropertyId.
     pub is_modal: bool,
+    /// UIA_IsOffscreenPropertyId: true when hidden/offscreen (e.g. closed nav drawer).
+    pub is_offscreen: bool,
     pub children: Vec<UiaElement>,
+}
+
+fn any_onscreen(e: &UiaElement) -> bool {
+    !e.is_offscreen || e.children.iter().any(any_onscreen)
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -173,12 +181,16 @@ pub fn to_ax(e: &UiaElement, start_time: &dyn Fn(u32) -> Option<u64>) -> AxNode 
             pid: e.process_id,
             start_time,
         }),
-        rect: e.rect,
+        rect: if e.is_offscreen { [0, 0, 0, 0] } else { e.rect },
         dialog: !e.is_password && is_dialog(e),
         children: if e.is_password {
             Vec::new()
         } else {
-            e.children.iter().map(|c| to_ax(c, start_time)).collect()
+            e.children
+                .iter()
+                .filter(|c| any_onscreen(c))
+                .map(|c| to_ax(c, start_time))
+                .collect()
         },
     }
 }
@@ -215,6 +227,9 @@ pub fn locate<'a>(
         if e.is_password || start_time(e.process_id) != Some(target.start_time) || e.process_id != target.pid {
             return None;
         }
+        if !any_onscreen(e) {
+            return None;
+        }
         let n = to_ax(
             &UiaElement {
                 children: Vec::new(),
@@ -223,7 +238,8 @@ pub fn locate<'a>(
             start_time,
         );
         let close = |a: i64, b: i64| (a - b).abs() <= 1;
-        if n.role == el.role
+        if !e.is_offscreen
+            && n.role == el.role
             && (n.title.as_ref(), n.label.as_ref(), n.id.as_ref())
                 == (el.title.as_ref(), el.label.as_ref(), el.id.as_ref())
             && close(n.rect[0], el.x)
@@ -619,5 +635,49 @@ mod tests {
         ));
         // Drive mode (background=false) keeps Focus.
         assert_eq!(plan_act(&button, &AxAction::Focus, None, false).unwrap(), UiaAct::Focus);
+    }
+
+    #[test]
+    fn offscreen_elements_are_filtered_from_ax_tree_and_locate() {
+        let target = TargetBinding { pid: 7, start_time: 100 };
+        let start = |pid: u32| (pid == 7).then_some(100);
+        let root = UiaElement {
+            control_type: control::WINDOW,
+            name: "Calculator".into(),
+            is_enabled: true,
+            process_id: 7,
+            rect: [0, 0, 338, 550],
+            children: vec![
+                UiaElement {
+                    handle: 1,
+                    control_type: control::LIST_ITEM,
+                    name: "Standard Calculator".into(),
+                    is_enabled: true,
+                    is_offscreen: true,
+                    process_id: 7,
+                    rect: [10, 120, 200, 40],
+                    ..Default::default()
+                },
+                UiaElement {
+                    handle: 2,
+                    control_type: control::BUTTON,
+                    name: "Four".into(),
+                    is_enabled: true,
+                    is_offscreen: false,
+                    process_id: 7,
+                    rect: [80, 400, 60, 40],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let ax = to_ax(&root, &start);
+        assert_eq!(ax.children.len(), 1);
+        assert_eq!(ax.children[0].title.as_deref(), Some("Four"));
+        let (table, _) = element_table(&[ax], target, [338, 550]);
+        assert!(table.iter().any(|e| e.title.as_deref() == Some("Four")));
+        assert!(!table.iter().any(|e| e.title.as_deref() == Some("Standard Calculator")));
+        let four = table.iter().find(|e| e.title.as_deref() == Some("Four")).unwrap();
+        assert_eq!(locate(&[root], four, &start, target).unwrap().handle, 2);
     }
 }

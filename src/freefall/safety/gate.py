@@ -2140,7 +2140,7 @@ class SafetyGate:
             return None
         if cmd.verb == "press" and tuple(cmd.args.get("keys") or ()) in (("cmd",), ("win",)):
             return "windows start menu key"
-        if cmd.verb == "type":
+        if cmd.verb in ("type", "el_type"):
             txt = str(cmd.args.get("text") or "").strip()
             # Accept single or double-escaped backslashes from Windows LLM formatting.
             norm = txt.replace("\\\\", "\\")
@@ -2159,7 +2159,7 @@ class SafetyGate:
             app_low = (app or "").strip().lower().removesuffix(".exe")
             if app_low in ("calculatorapp", "calculator", "calc") and re.fullmatch(r"[0-9+\-*/=.()%]+", txt):
                 return "calculator math input"
-        if cmd.verb == "click":
+        if cmd.verb in ("click", "el_press"):
             app_low = (app or "").strip().lower().removesuffix(".exe")
             if app_low in ("calculatorapp", "calculator", "calc"):
                 return "calculator button click"
@@ -2203,6 +2203,11 @@ class SafetyGate:
             nav_why = self.nav_fast_allow(cmd, app, held) if allow_fast else None
             if nav_why is not None and not (nav_why == "calculator button click" and self.floor(cmd, under, targets)):
                 return Verdict("allow", f"fast path: {nav_why}", None, 0.0, "nav fast path", fast=True)
+            # When confirmations are disabled and hard-deny + quit/close checks already passed,
+            # cloud risk scoring can never deny (it only ever returns allow or confirm -> allow
+            # in ordered_verdict). Skip the 1.2s cloud decider call completely (0 ms).
+            if not self.confirmations and not self.closes(cmd):
+                return Verdict("allow", "confirmations off", 0.0, 0.0, "local (confirmations off)", fast=False)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:

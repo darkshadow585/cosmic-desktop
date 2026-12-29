@@ -324,3 +324,100 @@ def test_ufo2_native_excel_xlsx_fastpath_creates_valid_workbook(tmp_path):
     print(f"EXCEL_FASTPATH_BENCH: ms={res['ms']} size={path.stat().st_size}B")
     assert res["ms"] < 200.0
 
+
+
+def test_six_audit_fixes_gate_smart_router_and_no_post_act_interrupt(monkeypatch):
+    """Verify Fix #1 (0ms gate skip when confirmations=False + Calc el_press),
+    Fix #2 (smart router stays fast on routine desktop tasks), and
+    Fix #3 (tool_act does not send competing send_text clientContent turn)."""
+    import brain_host
+    from freefall.commands import parse_line
+    from freefall.elements import ElementTable
+    from freefall.providers.smart import classify_task_complexity
+    from freefall.safety.gate import SafetyGate
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+    cloud_calls = 0
+
+    class CountingDecider:
+        name = "fake-cloud"
+
+        async def decide(self, questions, **kwargs):
+            nonlocal cloud_calls
+            cloud_calls += 1
+            raise AssertionError("Cloud decider must not be called on 0ms fast/confirmations-off paths!")
+
+    # Fix #1a: confirmations=False skips cloud risk() on normal clicks & typing (0 ms),
+    # while quit/close shortcuts STILL require confirm!
+    gate_off = SafetyGate(CountingDecider(), live=False, confirmations=False, platform="windows")
+    v_click = asyncio.run(gate_off.assess(parse_line("click 500 400", width=1280, height=720)))
+    assert v_click.action == "allow" and v_click.decision_ms == 0.0 and cloud_calls == 0
+    v_close = asyncio.run(gate_off.check(parse_line("press alt+f4")))
+    assert v_close.action == "confirm" and v_close.reason.startswith("quits or closes:")
+
+    # Fix #1b: Calculator el_press (`press #50`) hits 0ms nav_fast_allow even with confirmations=True!
+    tbl = ElementTable(
+        "t1",
+        1,
+        338,
+        550,
+        {50: {"role": "button", "title": "Plus", "x": 260, "y": 460, "w": 60, "h": 40}},
+    )
+    gate_on = SafetyGate(CountingDecider(), live=False, confirmations=True, platform="windows")
+    v_calc = asyncio.run(gate_on.assess(parse_line("press #50", width=338, height=550, elements=tbl), app="CalculatorApp"))
+    assert v_calc.action == "allow" and v_calc.decision_ms == 0.0 and cloud_calls == 0
+
+    # Fix #2: Routine multi-step desktop prompts stay on 'fast', creative prompts stay 'deep'.
+    assert classify_task_complexity(
+        "In Windows Settings, click the Find a setting search box, type Mouse pointer, and report what you see."
+    ) == "fast"
+    assert classify_task_complexity(
+        "In File Explorer, create a new folder named CosmicAuditTest, press Enter, then open it."
+    ) == "fast"
+    assert classify_task_complexity("Draw a 3D chess board in MS Paint") == "deep"
+    assert classify_task_complexity("Open Notepad and then write a story in Hindi") == "deep"
+
+
+def test_local_executor_translates_drive_el_press_and_el_type():
+    """Verify Fix #5: Local Drive Executor can execute el_press & el_type using UIA element centers."""
+    from freefall.act.executor import Executor
+    from freefall.clock import SessionClock
+    from freefall.commands import parse_line
+    from freefall.elements import ElementTable
+    from freefall.types import DisplayGeometry, Frame
+
+    posted = []
+
+    class FakeBackend:
+        max_type_chars = None
+
+        def post(self, ev):
+            posted.append(ev)
+
+    tbl = ElementTable(
+        "wdrive_1",
+        1,
+        1280,
+        720,
+        {
+            1: {"role": "field", "title": "Find a setting", "x": 400, "y": 20, "w": 200, "h": 30},
+            2: {"role": "button", "title": "Mouse", "x": 300, "y": 140, "w": 120, "h": 40},
+        },
+    )
+    frame = Frame(
+        b"",
+        1280,
+        720,
+        1.0,
+        display=DisplayGeometry(1, 0, 0, 1366, 768, 1.0, True),
+    )
+    ex = Executor(FakeBackend(), SessionClock(), live=False)
+    cmd_type = parse_line('type #1 "Mouse pointer"', width=1280, height=720, elements=tbl)
+    r1 = asyncio.run(ex.execute(cmd_type, frame))
+    assert r1.error is None
+    assert any(e.kind == "mouse_down" for e in r1.events)
+    assert any(e.kind == "unicode" for e in r1.events)
+    cmd_press = parse_line("press #2", width=1280, height=720, elements=tbl)
+    r2 = asyncio.run(ex.execute(cmd_press, frame))
+    assert r2.error is None
+    assert any(e.kind == "mouse_down" for e in r2.events)

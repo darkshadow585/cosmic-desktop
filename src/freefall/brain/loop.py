@@ -2419,7 +2419,7 @@ class Brain:
                     continue
                 if self._hold is not None:
                     await self._hold.wait()  # an overlapped step_done may still end the task
-                pre_table = self.elements.latest if self.elements else table
+                pre_table = getattr(self.elements, "latest", None) if self.elements else table
                 if is_quick_click_pair(prev_cmd, cmd, pre_table, fg_exe_vis):
                     self._quick_click_streak += 1
                 else:
@@ -2431,7 +2431,7 @@ class Brain:
                     self._turn_mutated = True
                     prev_cmd = cmd
                     if not queue.empty() and self.elements is not None:
-                        post_table = self.elements.latest
+                        post_table = getattr(self.elements, "latest", None)
                         if post_table is not None and post_table is not pre_table:
                             halt_reason = detect_mid_batch_surprise(pre_table, post_table, cmd, fg_exe_vis)
                             if halt_reason:
@@ -2917,7 +2917,11 @@ class Brain:
             wait_s = self.cfg.app_response_timeout_s
             if self._last_mutating_cmd is not None:
                 wait_s = self.anticipator.adaptive_timeout(self._last_mutating_cmd, wait_s)
-                if self._quick_click_streak >= 1 and self._last_mutating_cmd.verb == "el_press":
+                if (
+                    self._done_summary is None
+                    and self._quick_click_streak >= 1
+                    and self._last_mutating_cmd.verb == "el_press"
+                ):
                     wait_s = min(wait_s, 0.22)
             settle_t0 = time.monotonic()
             changed = await self.ring.wait_change_after(
@@ -3071,9 +3075,21 @@ class Brain:
         frame = self.ring.newest()
         if frame is None:
             return None
+        plan_ctx = ""
+        if self._plan_engine is not None and len(self._plan_engine.stages) >= 2:
+            pending = [s.title for s in self._plan_engine.stages if s.status != "done"]
+            if pending:
+                plan_ctx = f"\nPlan checkpoints still unchecked: {' | '.join(pending)}"
         answers = await self._decide(
             [dq.step_done()],
-            text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
+            text=(
+                f"Task: {self.task}\n"
+                f"Claimed summary: {summary}\n"
+                "Expected effect: EVERY requirement of the Task above is visibly complete on screen "
+                "(partial progress or only the first stage is NOT done)."
+                + plan_ctx
+                + await self._app_state(frame)
+            ),
             images=[frame],
         )
         if not answers or answers[0].probability is None:
@@ -3161,6 +3177,7 @@ class Brain:
         effective_max_turns = self.cfg.max_turns
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
+        empty_retried = False  # this turn was already planned again after a 0-command empty reply
         while turn < effective_max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -3293,6 +3310,26 @@ class Brain:
                 break
             reread = blip_retried = False
             result.commands += n
+            if (
+                n == 0
+                and self._done_summary is None
+                and not self._asked()
+                and not self._refused_turn
+                and not self.killswitch.stopped
+                and not empty_retried
+                and not self.cfg.dry_run
+            ):
+                empty_retried = True
+                restore = getattr(getattr(self.provider, "primary", self.provider), "restore_fast", None)
+                if callable(restore):
+                    restore()
+                self._log("turn_retry", turn=turn, error="empty_reply_0_commands")
+                self.feedback.append(
+                    "Your last reply had zero commands. Emit concrete command lines now to complete the task."
+                )
+                turn -= 1
+                continue
+            empty_retried = False
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break

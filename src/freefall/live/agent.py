@@ -887,6 +887,7 @@ class LiveAgent:
         *,
         allow_ax_query: bool = False,
         force: bool = False,
+        ax_timeout: float = 0.90,
     ) -> SoMSnapshot | None:
         som = getattr(self, "som", None)
         if som is None or frame is None:
@@ -902,8 +903,8 @@ class LiveAgent:
             if force or (isinstance(now, (int, float)) and now - getattr(self, "_last_som_ax_t", 0.0) >= 0.45):
                 self._last_som_ax_t = now if isinstance(now, (int, float)) else 0.0
                 with suppress(Exception):
-                    # 0.90s handles cold Windows UIA scans (~200-350ms); warm Stage 1B cache hits take 0.03ms.
-                    async with asyncio.timeout(0.90):
+                    # Bounded timeout keeps post-act sync fast while cold walks still succeed.
+                    async with asyncio.timeout(ax_timeout):
                         got = await self.resolver.ax_query()
                         if isinstance(got, list):
                             cands = [e for e in got if isinstance(e, dict)]
@@ -913,7 +914,7 @@ class LiveAgent:
 
     async def _push_post_act_sync_frame(self) -> bool:
         """Wait briefly for the post-action screen, stamp fresh SoM #1..#N badges, and push to the model
-        BEFORE toolResponse returns — eliminating the 1 FPS 'sees screen after clicking' lag!"""
+        BEFORE toolResponse returns — bounded tightly so clicks stay sub-400ms."""
         backend = getattr(self, "backend", None)
         if backend is None or getattr(backend, "prefers_crops", False):
             return False
@@ -925,12 +926,13 @@ class LiveAgent:
             return False
         fresh: Frame | None = None
         with suppress(Exception):
-            fresh = await ring.wait_for(lambda f: getattr(f, "t", 0.0) > act_t + 0.10, timeout=0.38)
+            fresh = await ring.wait_for(lambda f: getattr(f, "t", 0.0) > act_t + 0.06, timeout=0.18)
         if fresh is None:
             fresh = ring.newest() if callable(getattr(ring, "newest", None)) else None
         if fresh is None or self.frame_held(fresh):
             return False
-        som_snap = await self._refresh_som_for_frame(fresh, allow_ax_query=True, force=True)
+        # Reuse warm elements table when fresh, or run a tightly bounded 0.30s UIA query (never stall 900ms!).
+        som_snap = await self._refresh_som_for_frame(fresh, allow_ax_query=True, force=False, ax_timeout=0.30)
         send = fresh
         if som_snap is not None and som_snap.elements and getattr(self, "som", None) is not None:
             with suppress(Exception):
@@ -945,7 +947,7 @@ class LiveAgent:
                     thumb_luma=getattr(fresh, "thumb_luma", None),
                 )
         with suppress(Exception):
-            async with asyncio.timeout(0.85):
+            async with asyncio.timeout(0.30):
                 try:
                     sent = await backend.send_frame(send, "", wait=True)
                 except TypeError:
@@ -1098,7 +1100,11 @@ class LiveAgent:
         if backend is None:
             return
         now = self.s.clock.now()
-        if now - getattr(self, "_last_uia_push_t", 0.0) < 1.8:
+        # Never push a separate clientContent user turn right after an action or while speaking:
+        # doing so interrupts Gemini Live mid-reply (`live_interrupted`) and triggers duplicate clicks.
+        if self.last_act_t is not None and isinstance(now, (int, float)) and now - self.last_act_t < 3.0:
+            return
+        if now - getattr(self, "_last_uia_push_t", 0.0) < 3.0:
             return
         ctx = self._format_compact_uia()
         if not ctx or ctx == getattr(self, "_last_uia_digest", ""):
@@ -1242,7 +1248,8 @@ class LiveAgent:
                             self.denials += 1
                         return {"ok": False, "done": done, "error": status}
         post_synced = await self._push_post_act_sync_frame()
-        await self._maybe_push_uia_context()
+        # Note: Do NOT call _maybe_push_uia_context() here — fresh `elements` are already returned
+        # inside the toolResponse JSON below; a separate send_text() turn interrupts Gemini Live!
         res: dict[str, Any] = {"ok": True, "done": done}
         if clicked_labels:
             res["clicked"] = clicked_labels

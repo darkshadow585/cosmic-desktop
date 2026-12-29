@@ -36,8 +36,6 @@ _DEEP_KEYWORDS = (
     "sketch",
     "illustrat",
     "render",
-    "create",
-    "build",
     "develop",
     "code",
     "html",
@@ -46,31 +44,25 @@ _DEEP_KEYWORDS = (
     "story",
     "essay",
     "article",
-    "report",
     "analyz",
-    "plan",
     "debug",
-    "fix",
     "banao",
     "likho",
     "samjhao",
     "banaiye",
 )
-_MULTI_STEP_RE = re.compile(r"\b(?:and then|after that|uske baad|aur phir|then)\b", re.I)
 _TRANSIENT_ERR_RE = re.compile(r"\b(?:429|503|UNAVAILABLE|RESOURCE_EXHAUSTED|quota|high demand)\b", re.I)
 
 
 def classify_task_complexity(task: str) -> str:
-    """Return 'deep' for complex/creative/multi-step tasks, else 'fast' (<1 ms)."""
+    """Return 'deep' only for genuinely creative/coding/writing tasks; route routine
+    desktop clicks, navigation, settings, explorer, calculator, and form workflows to 'fast'
+    to avoid the 2.5s deep-model first-token timeout penalty (<1 ms)."""
     text = (task or "").strip()
     if not text:
         return "fast"
-    if len(text) > 140:
-        return "deep"
     low = text.lower()
     if any(kw in low for kw in _DEEP_KEYWORDS):
-        return "deep"
-    if _MULTI_STEP_RE.search(low):
         return "deep"
     return "fast"
 
@@ -169,6 +161,12 @@ class SmartRouterProvider:
                 except StopAsyncIteration:
                     return
                 except TimeoutError as exc:
+                    aclose = getattr(it, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception:
+                            pass
                     raise ProviderError(f"429 timeout: deep planner exceeded {DEEP_FIRST_TOKEN_TIMEOUT_S:.0f}s first-token budget") from exc
                 self.router.record_ok(lane_name, (time.monotonic() - t0) * 1000.0)
                 yielded = True

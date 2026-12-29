@@ -14,6 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use freefall_client_core::privacy::{AxNode, TargetBinding};
+use freefall_client_core::protocol::AxElement;
 use serde::{Deserialize, Serialize};
 
 pub const UIA_HELPER_FLAG: &str = "--uia-helper";
@@ -110,6 +111,10 @@ pub enum HelperRequest {
         region: [f64; 4],
         frame: [u32; 2],
     },
+    SnapshotForeground {
+        region: [f64; 4],
+        frame: [u32; 2],
+    },
     Shutdown,
 }
 
@@ -118,6 +123,7 @@ pub enum HelperRequest {
 pub enum HelperResponse {
     Pong,
     Snapshot { nodes: Vec<HelperNode> },
+    Elements { elements: Vec<AxElement>, truncated: bool },
     Error { message: String },
 }
 
@@ -318,6 +324,7 @@ impl SupervisedUiaHelper {
         };
         match self.request_timeout(&req, timeout)? {
             HelperResponse::Snapshot { nodes } => Ok(nodes.into_iter().map(AxNode::from).collect()),
+            HelperResponse::Elements { .. } => Err("uia-helper: unexpected elements response".into()),
             HelperResponse::Error { message } => Err(message),
             HelperResponse::Pong => Err("uia-helper: unexpected pong response".into()),
         }
@@ -368,6 +375,32 @@ pub fn run_uia_helper_stdio() -> i32 {
                         nodes: nodes.iter().map(HelperNode::from).collect(),
                     },
                     Err(message) => HelperResponse::Error { message },
+                }
+            }
+            Ok(HelperRequest::SnapshotForeground { region, frame }) => {
+                if let Some(fg) = crate::win::probe::foreground_window() {
+                    let (pid, _) = crate::win::probe::owner_of(fg);
+                    if let Some(start_time) = crate::win::probe::start_time(pid) {
+                        let target = TargetBinding { pid, start_time };
+                        match ax.tree(target, region, frame) {
+                            Ok(nodes) => {
+                                let (elements, truncated) =
+                                    freefall_client_core::privacy::element_table(&nodes, target, frame);
+                                HelperResponse::Elements { elements, truncated }
+                            }
+                            Err(message) => HelperResponse::Error { message },
+                        }
+                    } else {
+                        HelperResponse::Elements {
+                            elements: Vec::new(),
+                            truncated: false,
+                        }
+                    }
+                } else {
+                    HelperResponse::Elements {
+                        elements: Vec::new(),
+                        truncated: false,
+                    }
                 }
             }
             Err(e) => HelperResponse::Error {

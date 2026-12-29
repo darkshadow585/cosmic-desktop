@@ -57,9 +57,38 @@ class Executor:
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
         if cmd.verb in ELEMENT_VERBS:
-            # Only a client that sent the element table can act on its ids.
-            res.error = "element commands need a client with an element table"
-            return res
+            el = cmd.args.get("element")
+            if isinstance(el, dict) and all(k in el for k in ("x", "y", "w", "h")) and frame is not None:
+                cx = int(el["x"]) + max(1, int(el["w"])) // 2
+                cy = int(el["y"]) + max(1, int(el["h"])) // 2
+                if cmd.verb in ("el_press", "el_focus"):
+                    cmd = Command("click", {"x": cx, "y": cy, "button": "left"}, cmd.raw)
+                elif cmd.verb == "el_type":
+                    click_cmd = Command("click", {"x": cx, "y": cy, "button": "left"}, f"click {cx} {cy}")
+                    type_cmd = Command("type", {"text": str(cmd.args.get("text", ""))}, cmd.raw)
+                    mapping = Mapping.for_frame(frame)
+                    try:
+                        evs = plan_events(click_cmd, mapping, deepcopy(self.held))
+                        evs.append(OSEvent("sleep", ms=45))
+                        evs.extend(plan_events(type_cmd, mapping, deepcopy(self.held)))
+                        res.events = evs
+                    except Exception as exc:
+                        res.error = str(exc)
+                        return res
+                    try:
+                        await self._post_events(res)
+                    except BaseException:
+                        self.release_all()
+                        raise
+                    if res.error:
+                        self.release_all()
+                    res.posted_t = self.clock.now()
+                    res.injected = self.live and res.error is None
+                    return res
+            else:
+                # Only a client that sent the element table can act on its ids.
+                res.error = "element commands need a client with an element table"
+                return res
         if cmd.verb == "open" and self.live:
             # Opening apps and folders is done by the Freefall app client.
             res.error = "open needs the Freefall app client"
@@ -106,7 +135,8 @@ class Executor:
                 res.error = "stopped by kill switch"
                 break
             if ev.kind == "sleep":
-                await asyncio.sleep(ev.ms / 1000.0)
+                ms = min(ev.ms, 400) if (self.live and res.command.verb == "wait") else ev.ms
+                await asyncio.sleep(ms / 1000.0)
                 continue
             if self.live and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
                 await asyncio.sleep(0.015)  # let the target see hover before the press
