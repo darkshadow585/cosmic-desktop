@@ -1091,3 +1091,112 @@ def test_reflex_engine_uia_and_visual_patch_relock_and_3model_429_rotation():
         assert sr.active is b2
 
     asyncio.run(check_smart_cascade())
+
+
+def test_http2_prewarm_delta_crop_fast_patch_relock_and_10hz_micro_watcher():
+    """Verify FlashCUA HTTP/2 client + prewarm, Delta ROI crop round-trip,
+    cached half-res SIMD patch_relock speedup, and TickCUA 10 Hz safe ad-skip watcher."""
+    import io
+    from PIL import Image, ImageDraw
+
+    from freefall.commands import Command
+    from freefall.delta_crop import compute_delta_crop, remap_table_for_crop, unmap_command_from_crop
+    from freefall.elements import ElementTable
+    from freefall.micro_watcher import CpuMicroWatcher, find_safe_ad_skip_target
+    from freefall.providers._http import _HTTP2_AVAILABLE, aclose_all, client as http_client
+    from freefall.reflex import relock_visual_patch
+
+    # 1. HTTP/2 multiplexing enabled for remote HTTPS, disabled for local loopback
+    async def check_http2():
+        remote = http_client("https://generativelanguage.googleapis.com")
+        local = http_client("http://127.0.0.1:11434")
+        assert _HTTP2_AVAILABLE is True
+        assert getattr(remote._transport._pool, "_http2", False) is True
+        assert getattr(local._transport._pool, "_http2", False) is False
+        await aclose_all()
+
+    asyncio.run(check_http2())
+
+    # 2. FlashCUA Delta ROI crop + exact coordinate round-trip on 1280x720
+    def _scene_frame(with_dialog: bool, seq: int) -> Frame:
+        im = Image.new("RGB", (1280, 720), (16, 20, 30))
+        dr = ImageDraw.Draw(im)
+        for gx in range(0, 1280, 48):
+            dr.line((gx, 0, gx, 720), fill=(26, 32, 46))
+        for gy in range(0, 720, 48):
+            dr.line((0, gy, 1280, gy), fill=(26, 32, 46))
+        if with_dialog:
+            dr.rounded_rectangle((740, 420, 980, 500), radius=8, fill=(240, 245, 255), outline=(56, 189, 248), width=3)
+            dr.text((770, 450), "Replace All", fill=(15, 23, 42))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=70)
+        return Frame(jpeg=buf.getvalue(), width=1280, height=720, t=float(seq), seq=seq)
+
+    f1 = _scene_frame(False, 1)
+    f2 = _scene_frame(True, 2)
+    crop = compute_delta_crop(f2, prev_frame=f1)
+    assert crop is not None
+    assert crop.area_ratio <= 0.48
+    assert crop.bytes_saved > 0
+    orig_tbl = ElementTable(
+        table="t1",
+        frame_seq=2,
+        width=1280,
+        height=720,
+        elements={
+            1: {"role": "button", "title": "Far Corner", "x": 10, "y": 10, "w": 60, "h": 24},
+            2: {"role": "button", "title": "Replace All", "x": 760, "y": 440, "w": 120, "h": 32},
+        },
+    )
+    ctbl = remap_table_for_crop(orig_tbl, crop)
+    assert ctbl is not None and 2 in ctbl.elements and 1 not in ctbl.elements
+    local_el = ctbl.elements[2]
+    click_local = Command("click", {"x": local_el["x"] + 60, "y": local_el["y"] + 16, "button": "left"}, "click")
+    unmapped = unmap_command_from_crop(click_local, crop, orig_tbl)
+    assert unmapped.args["x"] == 820 and unmapped.args["y"] == 456
+    el_cmd = Command("el_press", {"el": 2, "element": local_el, "table": "t1"}, "press #2")
+    unmapped_el = unmap_command_from_crop(el_cmd, crop, orig_tbl)
+    assert unmapped_el.args["element"]["x"] == 760 and unmapped_el.args["element"]["y"] == 440
+
+    # 3. Cached half-res SIMD patch_relock on full 1280x720 shifted button (<60ms cold, <25ms warm)
+    def _btn_1280(btn_y: int, seq: int) -> Frame:
+        im = Image.new("RGB", (1280, 720), (17, 24, 39))
+        dr = ImageDraw.Draw(im)
+        dr.rounded_rectangle((280, btn_y, 410, btn_y + 38), radius=8, fill=(22, 163, 74), outline=(255, 255, 255), width=2)
+        dr.text((296, btn_y + 12), "Confirm Order", fill=(255, 255, 255))
+        if seq == 2:
+            dr.rectangle((30, 80, 620, 128), fill=(185, 28, 28))
+            dr.text((48, 96), "LIVE BANNER ALERT", fill=(255, 255, 255))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=70)
+        return Frame(jpeg=buf.getvalue(), width=1280, height=720, t=float(seq), seq=seq)
+
+    bf1 = _btn_1280(170, 1)
+    bf2 = _btn_1280(220, 2)
+    rl_cold = relock_visual_patch(bf1, bf2, 345, 189)
+    assert rl_cold is not None and abs(rl_cold.dy - 50) <= 2 and rl_cold.score >= 0.92
+    rl_warm = relock_visual_patch(bf1, bf2, 345, 189)
+    assert rl_warm is not None and rl_warm.ms < 25.0
+
+    # 4. TickCUA 10 Hz CPU Micro-Watcher safety & cooldown checks
+    els = [
+        {"role": "button", "title": "Confirm Order", "x": 300, "y": 200, "w": 130, "h": 36},
+        {"role": "button", "title": "Delete Account", "x": 500, "y": 200, "w": 130, "h": 36},
+        {"role": "button", "title": "Skip Ads", "x": 960, "y": 540, "w": 110, "h": 38},
+    ]
+    assert find_safe_ad_skip_target(els, fg_exe="notepad.exe", fg_title="notes.txt") is None
+    hit = find_safe_ad_skip_target(els, fg_exe="msedge.exe", fg_title="Song - YouTube")
+    assert hit is not None and hit[1] == "skip ads"
+    # Generic "Skip" blocked outside video sites, allowed on YouTube
+    generic_skip = [{"role": "button", "title": "Skip", "x": 900, "y": 540, "w": 80, "h": 34}]
+    assert find_safe_ad_skip_target(generic_skip, fg_exe="msedge.exe", fg_title="Account Setup Wizard") is None
+    assert find_safe_ad_skip_target(generic_skip, fg_exe="msedge.exe", fg_title="Lofi Beats - YouTube") is not None
+    # Cooldown prevents double-clicking within 2.5s
+    mw = CpuMicroWatcher(cooldown_s=2.5, max_clicks=3)
+    h1 = mw.inspect_once(els, fg_exe="msedge.exe", fg_title="Song - YouTube", now=10.0)
+    h2 = mw.inspect_once(els, fg_exe="msedge.exe", fg_title="Song - YouTube", now=10.5)
+    h3 = mw.inspect_once(els, fg_exe="msedge.exe", fg_title="Song - YouTube", now=13.0)
+    assert h1 is not None and h1[:2] == (1015, 559)
+    assert h2 is None
+    assert h3 is not None and mw.stats.clicks == 2
+

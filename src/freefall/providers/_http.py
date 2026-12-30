@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
+import time
 from typing import Any, AsyncIterator
 
 import httpx
@@ -11,6 +13,15 @@ import httpx
 from ..config import _is_loopback
 from ..redact import redact_provider_text
 from .base import ProviderError, StreamTiming, parse_retry_after
+
+_HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
+_DEFAULT_LIMITS = httpx.Limits(
+    max_connections=32,
+    max_keepalive_connections=16,
+    keepalive_expiry=90.0,
+)
+_PREWARM_TTL_S = 75.0
+_warmed_origins: dict[tuple[int, str], float] = {}
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 # A model server on this computer (Ollama, LM Studio, vLLM...) may need well
@@ -46,20 +57,55 @@ def _origin(url: str) -> str:
 
 
 def client(base_url: str = "") -> httpx.AsyncClient:
-    """One pooled client per base URL and event loop so TLS sessions are reused."""
+    """One pooled HTTP/2-capable client per base URL and event loop so TLS sessions are reused."""
     loop = asyncio.get_running_loop()
     entry = _clients.get(base_url)
     if entry is None or entry[0] is not loop or entry[1].is_closed:
-        # Match doctor: a local model should not require NO_PROXY to be reachable.
+        host = httpx.URL(base_url).host if base_url else ""
+        is_local = _is_loopback(host) if host else False
+        # Enable HTTP/2 multiplexing for remote HTTPS APIs (FlashCUA-style single persistent
+        # TLS connection across planner + verifier + STT); keep HTTP/1.1 for local loopback servers.
+        use_h2 = _HTTP2_AVAILABLE and bool(base_url) and base_url.lower().startswith("https://") and not is_local
         c = httpx.AsyncClient(
+            http2=use_h2,
+            limits=_DEFAULT_LIMITS,
             timeout=timeout_for(base_url),
             headers={"user-agent": USER_AGENT},
-            trust_env=not _is_loopback(httpx.URL(base_url).host),
+            trust_env=not is_local,
         )
         _clients[base_url] = (loop, c)
     else:
         c = entry[1]
     return c
+
+
+async def prewarm_origin(url: str, *, timeout: float = 4.0) -> float:
+    """Establish DNS + TCP + TLS 1.3 + HTTP/2 ALPN in the background before Turn 1.
+
+    Returns warm-up duration in ms (0.0 if already hot within TTL, -1.0 on network error).
+    """
+    if not url or not url.lower().startswith("https://"):
+        return -1.0
+    try:
+        orig = _origin(url)
+        host = httpx.URL(orig).host
+        if not host or _is_loopback(host):
+            return -1.0
+    except Exception:
+        return -1.0
+    loop = asyncio.get_running_loop()
+    key = (id(loop), orig)
+    now = time.monotonic()
+    if (now - _warmed_origins.get(key, 0.0)) < _PREWARM_TTL_S:
+        return 0.0
+    t0 = time.perf_counter()
+    try:
+        c = client(orig)
+        await c.head(f"{orig}/", timeout=timeout)
+        _warmed_origins[key] = time.monotonic()
+        return round((time.perf_counter() - t0) * 1000.0, 1)
+    except Exception:
+        return -1.0
 
 
 async def aclose_all() -> None:
@@ -68,6 +114,8 @@ async def aclose_all() -> None:
     loop = asyncio.get_running_loop()
     for key in [k for k, (owner, _) in _clients.items() if owner is loop]:
         await _clients.pop(key)[1].aclose()
+    for k in [k for k in _warmed_origins if k[0] == id(loop)]:
+        _warmed_origins.pop(k, None)
 
 
 def _safe_error_text(body: bytes, limit: int = 400) -> str:

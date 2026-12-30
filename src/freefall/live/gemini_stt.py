@@ -19,7 +19,7 @@ from typing import Any, AsyncIterator, Sequence
 
 import httpx
 
-from ..providers._http import _safe_error_text, client as pooled_http_client
+from ..providers._http import _safe_error_text, client as pooled_http_client, prewarm_origin
 from ..providers.gemini_live import DEFAULT_BASE_URL, GeminiLiveSession, LiveSessionConfig, ProviderError
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage, resample_pcm16
@@ -215,8 +215,7 @@ class GeminiTranscribeTextBackend:
 
     async def _warm_http(self) -> None:
         with suppress(Exception):
-            cli = pooled_http_client(self.base_url)
-            await cli.head(f"{self.base_url}/models/{self.text_model}", timeout=httpx.Timeout(4.0))
+            await prewarm_origin(self.base_url, timeout=4.0)
 
     @property
     def reconnects(self) -> int:

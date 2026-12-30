@@ -265,6 +265,8 @@ class BrainConfig:
     set_of_mark: bool = True
     local_uia_verify_done: bool = False
     compact_prompt: bool = False
+    delta_crop: bool = True
+    auto_skip_ads: bool = True
 
 
 # macOS chords loginwindow handles even when posted to one app's process
@@ -2456,15 +2458,74 @@ class Brain:
                 )
             )
         som_images = list(frames)
+        active_crop = None
+        model_frame = frame
+        model_table = table
+        model_cursor_px = cursor_px
+        if (
+            turn > 1
+            and not skip_vision
+            and self.cfg.delta_crop
+            and not self.cfg.guide
+            and not self.cfg.dry_run
+            and not visual_app
+            and not self._force_vision
+            and not self.extra_images
+            and not self._last_turn_no_change
+            and len(som_images) == 1
+        ):
+            from ..delta_crop import compute_delta_crop, remap_table_for_crop
+
+            cand_crop = compute_delta_crop(frame, prev_frame=getattr(self, "_prev_turn_frame", None))
+            if cand_crop is not None:
+                cropped_tbl = remap_table_for_crop(table, cand_crop) if table is not None else None
+                if table is None or (cropped_tbl is not None and len(cropped_tbl) > 0):
+                    active_crop = cand_crop
+                    model_frame = active_crop.frame
+                    model_table = cropped_tbl
+                    som_images = [active_crop.frame]
+                    if model_table is not None:
+                        element_lines = model_table.lines(
+                            self.space,
+                            limit=el_limit,
+                            actionable_only=self.cfg.actionable_elements_only,
+                        )
+                    if cursor_px is not None:
+                        cx_p, cy_p = cursor_px
+                        if (
+                            active_crop.ox <= cx_p < active_crop.ox + active_crop.cw
+                            and active_crop.oy <= cy_p < active_crop.oy + active_crop.ch
+                        ):
+                            model_cursor_px = (cx_p - active_crop.ox, cy_p - active_crop.oy)
+                        else:
+                            model_cursor_px = None
+                    hints.append(
+                        f"Delta-ROI crop ({active_crop.cw}x{active_crop.ch} of {active_crop.full_w}x{active_crop.full_h}): "
+                        "use #N or coordinates in this cropped view, or write see for full screen."
+                    )
+                    self._log(
+                        "delta_crop",
+                        turn=turn,
+                        ox=active_crop.ox,
+                        oy=active_crop.oy,
+                        cw=active_crop.cw,
+                        ch=active_crop.ch,
+                        area_ratio=active_crop.area_ratio,
+                        bytes_before=active_crop.bytes_before,
+                        bytes_after=active_crop.bytes_after,
+                        bytes_saved=active_crop.bytes_saved,
+                        ms=active_crop.ms,
+                        reason=active_crop.reason,
+                    )
         if (
             not skip_vision
             and self.cfg.set_of_mark
             and not self.cfg.guide
             and not self.cfg.dry_run
-            and table
+            and model_table
             and som_images
         ):
-            stamped_frame, som_badges = stamp_set_of_mark(som_images[-1], table)
+            stamped_frame, som_badges = stamp_set_of_mark(som_images[-1], model_table)
             if som_badges:
                 som_images[-1] = stamped_frame
                 hints.append(
@@ -2488,7 +2549,7 @@ class Brain:
         compacted_summary, delta_confirmed = self._precompactor.slice_confirmed(self.confirmed)
         parts = dict(
             task=self.task,
-            frame=frame,
+            frame=model_frame,
             turn=turn,
             max_turns=self.cfg.max_turns,
             held=self.executor.held.describe(),
@@ -2497,12 +2558,12 @@ class Brain:
             tasks_summary=self.tasks.summary(),
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
-            cursor_px=cursor_px,
+            cursor_px=model_cursor_px,
             hints=hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=element_lines,
-            elements_truncated=bool(table and table.truncated),
+            elements_truncated=bool(model_table and model_table.truncated),
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
             dt_ms=dt_ms,
@@ -2524,7 +2585,7 @@ class Brain:
         prompt = system_prompt(
             self.space,
             pointer=self.pointer is not None and not self.cfg.guide,
-            elements=bool(table),
+            elements=bool(model_table),
             guide=self.cfg.guide,
             platform=self.cfg.platform,
             language=self.cfg.language,
@@ -2552,10 +2613,15 @@ class Brain:
             if launched:
                 self._log("precompact_launched", turn=turn, confirmed_idx=len(self.confirmed))
         messages = [Message("system", prompt), Message("user", context)]
-        img_note = "no image (vision-last)" if skip_vision else f"{len(frame.jpeg) // 1024} KB"
+        if skip_vision:
+            img_note = "no image (vision-last)"
+        elif active_crop is not None:
+            img_note = f"{len(model_frame.jpeg) // 1024} KB (delta {active_crop.cw}x{active_crop.ch})"
+        else:
+            img_note = f"{len(frame.jpeg) // 1024} KB"
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
-            f"{frame.width}x{frame.height}, {img_note} -> {self.provider.name}"
+            f"{model_frame.width}x{model_frame.height}, {img_note} -> {self.provider.name}"
         )
         self._log(
             "turn",
@@ -2564,11 +2630,16 @@ class Brain:
             frame_t=frame.t,
             request_t=request_t,
             context=logged,
-            elements=len(table) if table else 0,
+            elements=len(model_table) if model_table else 0,
             vision_skipped=skip_vision,
         )
 
-        parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
+        parser = LineParser(
+            width=model_frame.width,
+            height=model_frame.height,
+            space=self.space,
+            elements=model_table if model_table else None,
+        )
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         watchers: list[asyncio.Task] = []
@@ -2681,6 +2752,10 @@ class Brain:
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     rejected = True
                     continue
+                if active_crop is not None:
+                    from ..delta_crop import unmap_command_from_crop
+
+                    p = unmap_command_from_crop(p, active_crop, table)
                 if p.verb in ("click", "double") and "x" in p.args and "y" in p.args:
                     bucket = (p.verb, int(p.args["x"]) // 8, int(p.args["y"]) // 8)
                     seen_cnt = turn_click_buckets.get(bucket, 0) + 1
@@ -2848,6 +2923,7 @@ class Brain:
         # App-response watchers keep running into the next turn: they only
         # fill in clocks, and the loop waits for the screen to react itself.
         # The dispatcher may have stopped after the provider's last chunk.
+        self._prev_turn_frame = frame
         return n_cmds, stopped or self.killswitch.stopped
 
     def _asked(self) -> bool:
@@ -3412,11 +3488,62 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        self._prev_turn_frame: Frame | None = None
         _primary = getattr(self.provider, "primary", self.provider)
         _select = getattr(_primary, "select_for_task", None)
         if callable(_select):
             _chosen = _select(task)
             self._log("smart_router", lane=_chosen, model=getattr(self.provider, "name", ""))
+        # FlashCUA-style background HTTP/2 + TLS pre-warm while Turn 1 frame captures (~200-600 ms saved on cold turn).
+        if not self.cfg.dry_run:
+            from ..providers._http import prewarm_origin
+
+            _active_prov = getattr(_primary, "active", _primary)
+            _base_url = getattr(_active_prov, "base_url", None) or getattr(self.provider, "base_url", None)
+            if isinstance(_base_url, str) and _base_url.startswith("https://"):
+                self._watchers.append(asyncio.create_task(prewarm_origin(_base_url), name="http2-prewarm"))
+        # TickCUA-style 10 Hz CPU-only micro-watcher for zero-cloud browser ad-skip reflexes.
+        _micro_watcher = None
+        if not self.cfg.dry_run and not self.cfg.guide and self.cfg.auto_skip_ads and self.elements is not None:
+            from ..micro_watcher import CpuMicroWatcher
+
+            _micro_watcher = CpuMicroWatcher(interval_s=0.10, cooldown_s=2.5, max_clicks=6)
+
+            def _mw_get_elements():
+                tbl = getattr(self.elements, "latest", None)
+                return tbl.elements.values() if (tbl is not None and getattr(tbl, "elements", None)) else None
+
+            def _mw_get_fg() -> tuple[str | None, str]:
+                if callable(self._fg_reader):
+                    try:
+                        fg = self._fg_reader()
+                        if fg is not None:
+                            return getattr(fg, "exe", None), str(getattr(fg, "title", "") or "")
+                    except Exception:
+                        pass
+                app_n = self.notes_app() if hasattr(self, "notes_app") else None
+                return app_n, ""
+
+            async def _mw_click(cx: int, cy: int, lbl: str, el: dict) -> None:
+                f = self.ring.newest()
+                if f is None or self.killswitch.stopped or self.interrupted.is_set():
+                    return
+                click_cmd = Command("click", {"x": cx, "y": cy, "button": "left", "element": el}, f"click {cx} {cy} [micro_watcher:{lbl}]")
+                await self.executor.execute(click_cmd, f)
+                self.print(f"  micro-watcher (10Hz CPU, 0 cloud): auto-clicked {lbl!r} at ({cx}, {cy})")
+                self._log("micro_watcher_click", label=lbl, x=cx, y=cy)
+
+            self._watchers.append(
+                asyncio.create_task(
+                    _micro_watcher.run_loop(
+                        get_elements=_mw_get_elements,
+                        get_foreground=_mw_get_fg,
+                        on_trigger=_mw_click,
+                        is_paused=lambda: self.killswitch.stopped or self.interrupted.is_set(),
+                    ),
+                    name="cpu-micro-watcher",
+                )
+            )
         self._decider_cooldown_until = 0.0
         self._decider_429_streak = 0
         self._reply_cut_streak = 0
