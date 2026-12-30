@@ -27,8 +27,20 @@ from .base import LiveEvent, Usage, resample_pcm16
 DEFAULT_STT_MODEL = "gemini-transcribe-live-1"
 DEFAULT_TEXT_MODEL = "gemini-3-flash-preview"
 FALLBACK_TEXT_MODEL = "gemini-3.5-flash-lite"
+TEXT_MODEL_CHAIN = (
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.1-flash-lite-preview",
+)
+MODEL_COOLDOWN_S = 120.0
 MAX_HISTORY_MESSAGES = 12
 WAKE_FOLLOWUP_S = 6.0
+
+_NOISE_ONLY_RE = re.compile(
+    r"^(?:uh+|um+|erm+|hmm+|hm+|ah+|oh+|ok|okay|yeah|yes|yep|haan|han|the|a|an|to|it|is|so|hi|hey|hello)[\s,.!?]*$",
+    re.I,
+)
 
 _ACTION_INTENT_RE = re.compile(
     r"\b(?:open|launch|click|tap|press|double|play|pause|resume|search|find|type|write|scroll|close|switch|"
@@ -183,6 +195,7 @@ class GeminiTranscribeTextBackend:
         self._last_user_utterance: str = ""
         self._tool_ran_this_turn: bool = False
         self._latest_som_context: str = ""
+        self._model_cooldown_until: dict[str, float] = {}
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
         self._system = system
@@ -382,6 +395,10 @@ class GeminiTranscribeTextBackend:
         self._emitted_interim = ""
         if not raw_text or raw_text == self._last_sent_turn:
             return
+        # Drop tiny 1-word ambient/background noise fragments so room chatter or music lyrics
+        # never trigger phantom clicks or burn API quota.
+        if len(raw_text) < 3 or _NOISE_ONLY_RE.match(raw_text):
+            return
         self._last_sent_turn = raw_text
         text = raw_text
         if self.wake_word:
@@ -465,18 +482,41 @@ class GeminiTranscribeTextBackend:
                 out_txt = int(meta.get("responseTokenCount") or 0)
                 await self._events.put(LiveEvent("usage", usage=Usage(in_audio=in_aud, out_text=out_txt)))
 
+    def _pick_healthy_model(self, tried: set[str]) -> str | None:
+        now = time.monotonic()
+        ordered: list[str] = [self.text_model]
+        for m in TEXT_MODEL_CHAIN:
+            if m not in ordered:
+                ordered.append(m)
+        for m in ordered:
+            if m in tried:
+                continue
+            if now >= self._model_cooldown_until.get(m, 0.0):
+                return m
+        return None
+
     async def _generate_sse(
         self,
         *,
         force_tool: bool = False,
-        _retry_503: bool = False,
-        _model_override: str | None = None,
+        _tried_models: set[str] | None = None,
     ) -> None:
         self._sanitize_history()
         if not self._history:
             await self._events.put(LiveEvent("turn_complete"))
             return
-        active_model = _model_override or self.text_model
+        tried = set(_tried_models or ())
+        active_model = self._pick_healthy_model(tried)
+        if active_model is None:
+            await self._events.put(
+                LiveEvent(
+                    "transcript_out",
+                    text="Gemini API का कोटा अभी पूरा हो गया है (HTTP 429) — कृपया Settings में नई API key डालें या कुछ देर बाद प्रयास करें।",
+                )
+            )
+            await self._events.put(LiveEvent("turn_complete"))
+            return
+        tried.add(active_model)
         url = f"{self.base_url}/models/{active_model}:streamGenerateContent?alt=sse"
         has_img = any(
             isinstance(p, dict) and "inlineData" in p
@@ -518,12 +558,22 @@ class GeminiTranscribeTextBackend:
             async with cli.stream("POST", url, headers={"x-goog-api-key": self._key}, json=body) as resp:
                 if resp.status_code >= 400:
                     err = _safe_error_text(await resp.aread(), 200)
-                    if resp.status_code in (429, 502, 503, 504) and not _retry_503:
-                        # On high-demand / quota spike, fall back cleanly to gemini-3.5-flash-lite.
-                        fb = FALLBACK_TEXT_MODEL if active_model != FALLBACK_TEXT_MODEL else active_model
-                        await asyncio.sleep(0.25)
-                        await self._generate_sse(force_tool=force_tool, _retry_503=True, _model_override=fb)
-                        return
+                    if resp.status_code in (429, 502, 503, 504):
+                        # Cool down rate-limited/overloaded model and rotate immediately across TEXT_MODEL_CHAIN.
+                        self._model_cooldown_until[active_model] = time.monotonic() + (
+                            MODEL_COOLDOWN_S if resp.status_code == 429 else 30.0
+                        )
+                        if self._pick_healthy_model(tried) is not None:
+                            await asyncio.sleep(0.15)
+                            await self._generate_sse(force_tool=force_tool, _tried_models=tried)
+                            return
+                        if resp.status_code == 429:
+                            await self._events.put(
+                                LiveEvent(
+                                    "transcript_out",
+                                    text="Gemini API का कोटा पूरा हो गया है (HTTP 429) — Settings में दूसरी API key जोड़ें या कोटा रीसेट होने का इंतज़ार करें।",
+                                )
+                            )
                     await self._events.put(LiveEvent("error", text=f"text LLM HTTP {resp.status_code}: {err}"))
                     await self._events.put(LiveEvent("turn_complete"))
                     return
@@ -564,19 +614,17 @@ class GeminiTranscribeTextBackend:
             if last_usage is not None:
                 await self._events.put(LiveEvent("usage", usage=last_usage))
             joined_text = "".join(buffered_texts).strip()
-            # ZERO-HALLUCINATION GUARD: if the model emitted fake progress text ("clicking...",
-            # "प्रोसेस स्टार्ट हो रहा है") or failed to emit any tool call on a clear action request
-            # before any tool has executed this turn, discard the fake text and force a real tool call!
+            # ZERO-HALLUCINATION GUARD (strict): ONLY force mode=ANY when the model itself
+            # emitted fake progress narration ("clicking...", "प्रोसेस स्टार्ट हो रहा है") with
+            # zero tool calls. Never force clicks on vague/ambient speech so background noise or
+            # YouTube lyrics never trigger unprompted clicks!
             if (
                 not pending_tools
                 and not force_tool
                 and tools
-                and (
-                    looks_like_fake_progress(joined_text)
-                    or (not self._tool_ran_this_turn and looks_like_action_request(self._last_user_utterance))
-                )
+                and looks_like_fake_progress(joined_text)
             ):
-                await self._generate_sse(force_tool=True)
+                await self._generate_sse(force_tool=True, _tried_models=tried - {active_model})
                 return
             # Append model turn BEFORE emitting tool calls so send_tool_result never races ahead of it.
             if model_parts:

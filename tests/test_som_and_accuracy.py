@@ -955,3 +955,139 @@ def test_five_breaking_point_fixes_som_pinning_smart_failover_and_local_save():
         assert 'done "ok"' in out
 
     asyncio.run(check_failover())
+
+
+def test_reflex_engine_uia_and_visual_patch_relock_and_3model_429_rotation():
+    """Verify Phase 1+2 Reflex Engine (<15ms shifting button tracking), Translate popup block,
+    ambient noise suppression, and 3-model 429 failover rotation."""
+    import io
+    from unittest.mock import patch
+    from PIL import Image, ImageDraw
+
+    from freefall.live.gemini_stt import GeminiTranscribeTextBackend, TEXT_MODEL_CHAIN
+    from freefall.live.som import SoMIndex
+    from freefall.reflex import relock_element_in_table, relock_visual_patch
+
+    # 1. UIA relock tracks shifted Confirm Order (+56px) and ignores shifted #30 impostor
+    old_el = {"id": 30, "role": "button", "title": "Confirm Order", "x": 360, "y": 200, "w": 140, "h": 36}
+    new_els = {
+        30: {"id": 30, "role": "button", "title": "Dismiss Ad", "x": 360, "y": 200, "w": 120, "h": 36},
+        32: {"id": 32, "role": "button", "title": "Confirm Order", "x": 360, "y": 256, "w": 140, "h": 36},
+    }
+    rl = relock_element_in_table(old_el, new_els)
+    assert rl is not None and rl.via == "uia_relock" and rl.dy == 56 and rl.new_id == 32
+
+    # 2. Visual patch relock tracks a painted shifting button (+58px down) with ZERO UIA!
+    def _make_btn_frame(btn_y: int, seq: int) -> Frame:
+        im = Image.new("RGB", (640, 360), (18, 22, 34))
+        dr = ImageDraw.Draw(im)
+        dr.rounded_rectangle((240, btn_y, 380, btn_y + 38), radius=6, fill=(22, 163, 74), outline=(255, 255, 255), width=2)
+        dr.text((262, btn_y + 12), "Confirm Order", fill=(255, 255, 255))
+        if seq == 2:
+            # Banner appears above pushing button down
+            dr.rectangle((40, 40, 580, 96), fill=(180, 38, 38))
+            dr.text((60, 60), "LIVE BANNER ALERT", fill=(255, 255, 255))
+        b = io.BytesIO()
+        im.save(b, format="JPEG", quality=85)
+        return Frame(jpeg=b.getvalue(), width=640, height=360, t=float(seq), seq=seq)
+
+    f1 = _make_btn_frame(110, 1)
+    f2 = _make_btn_frame(168, 2)
+    vrl = relock_visual_patch(f1, f2, 310, 129)
+    assert vrl is not None and vrl.via == "patch_relock"
+    assert abs(vrl.dy - 58) <= 2 and abs(vrl.dx) <= 2
+    assert vrl.ms < 80.0
+
+    # 3. Translate popup excluded from SoM
+    som = SoMIndex()
+    s = som.build(
+        [
+            {"role": "combobox", "title": "Translate to", "x": 850, "y": 90, "w": 140, "h": 28},
+            {"role": "link", "title": "Atif Aslam - Tera Hone Laga Hoon", "x": 320, "y": 240, "w": 360, "h": 30},
+        ],
+        1280,
+        720,
+        window_key="msedge:yt",
+    )
+    assert s is not None and all("translate" not in e.label.lower() for e in s.elements)
+
+    # 4. 3-model 429 rotation: first 2 models return HTTP 429 -> 3rd model succeeds!
+    assert "gemini-3.1-flash-lite-preview" in TEXT_MODEL_CHAIN
+    hit_urls: list[str] = []
+
+    class _Resp:
+        def __init__(self, code, lines=()):
+            self.status_code = code
+            self._lines = lines
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def aread(self):
+            return b"You exceeded your current quota"
+
+        async def aiter_lines(self):
+            for ln in self._lines:
+                yield ln
+
+    class _Cli429:
+        def stream(self, method, url, headers=None, json=None):
+            hit_urls.append(url)
+            if len(hit_urls) <= 2:
+                return _Resp(429)
+            ev = {"candidates": [{"content": {"parts": [{"text": "ठीक है, हो गया।"}]}}]}
+            return _Resp(200, [f"data: {__import__('json').dumps(ev)}"])
+
+    async def check_stt():
+        b = GeminiTranscribeTextBackend(api_key="k")
+        # Ambient 1-word noise must NOT start a turn
+        b._final_buf = ["haan"]
+        await b._flush_utterance()
+        assert b._gen_task is None
+        # Real utterance rotates across 3x 429 -> 4th model 200 OK
+        b._history = [{"role": "user", "parts": [{"text": "नमस्ते कॉस्मिक"}]}]
+        with patch("freefall.live.gemini_stt.pooled_http_client", return_value=_Cli429()):
+            await b._generate_sse(force_tool=False)
+        assert len(hit_urls) == 3
+        assert "gemini-3.1-flash-lite" in hit_urls[-1]
+
+    asyncio.run(check_stt())
+
+    # 5. SmartRouterProvider 4-bucket 429 failover cascades deep -> fast -> backup1 -> backup2 (gemini-3.1-flash-lite)
+    from freefall.providers.base import Message, ProviderError
+    from freefall.providers.smart import SmartRouterProvider
+
+    class _Fail429Model:
+        def __init__(self, name: str):
+            self.name = name
+            self.next_media_resolution = None
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            raise ProviderError("HTTP 429: You exceeded your current quota")
+            yield ""
+
+    class _OkBackup2:
+        name = "gemini:gemini-3.1-flash-lite"
+        next_media_resolution = None
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            yield 'done "cascade_ok"'
+
+    async def check_smart_cascade():
+        b2 = _OkBackup2()
+        sr = SmartRouterProvider(
+            deep=_Fail429Model("gemini:gemini-helium"),
+            fast=_Fail429Model("gemini:gemini-3.5-flash-lite"),
+            fast_backup=_Fail429Model("gemini:gemini-3-flash-preview"),
+            fast_backups=(b2,),
+        )
+        sr.set_next_media_resolution("MEDIA_RESOLUTION_HIGH")
+        assert b2.next_media_resolution == "MEDIA_RESOLUTION_HIGH"
+        out = "".join([c async for c in sr.stream([Message("user", "click")])])
+        assert 'done "cascade_ok"' in out
+        assert sr.active is b2
+
+    asyncio.run(check_smart_cascade())

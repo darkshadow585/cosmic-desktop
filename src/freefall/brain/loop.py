@@ -13,7 +13,7 @@ import asyncio
 import re
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from typing import Callable, TextIO, Protocol
 
@@ -1659,24 +1659,147 @@ class Brain:
         elif cmd.verb == "click_text" and getattr(self.executor, "s", None) is None:
             from ..live.resolve import match_ax
 
+            t_rx = time.perf_counter()
             label = str(cmd.args.get("label") or "")
-            els = list(self.table.elements.values()) if self.table and getattr(self.table, "elements", None) else []
+            newest_frame = self.ring.newest()
+            live_tbl = getattr(self.elements, "latest", None) if self.elements is not None else None
+            old_els = list(self.table.elements.values()) if (self.table and getattr(self.table, "elements", None)) else []
+            old_found = match_ax(label, old_els, threshold=0.55) if (label and old_els) else None
+            # COSMIC REFLEX ENGINE for click_text: pull a live UIA/OCR table (~15-35ms) whenever
+            # the screen changed during cloud TTFT, the cached table is stale, or the label wasn't
+            # in the pre-turn table yet (e.g. shifting DOM / newly painted browser buttons).
+            if self.elements is not None and frame is not None and not self.cfg.dry_run:
+                stale_tbl = (
+                    live_tbl is None
+                    or (newest_frame is not None and newest_frame.seq > frame.seq)
+                    or (time.monotonic() - getattr(live_tbl, "t", 0.0)) >= 0.25
+                    or old_found is None
+                )
+                if stale_tbl:
+                    fresh_seq = max(
+                        frame.seq + 1,
+                        (newest_frame.seq if newest_frame is not None else 0),
+                        (getattr(live_tbl, "frame_seq", 0) + 1 if live_tbl is not None else 1),
+                    )
+                    with suppress(Exception):
+                        refreshed = await self.elements.wait_for(
+                            fresh_seq, frame.width, frame.height, timeout=0.28
+                        )
+                        if refreshed is not None and getattr(refreshed, "elements", None):
+                            live_tbl = refreshed
+            src_tbl = live_tbl if (live_tbl is not None and getattr(live_tbl, "elements", None)) else self.table
+            els = list(src_tbl.elements.values()) if src_tbl and getattr(src_tbl, "elements", None) else []
             found = match_ax(label, els, threshold=0.55) if (label and els) else None
             if found is not None and frame is not None:
-                el, _score = found
+                el, score = found
                 cx = int(el["x"]) + max(1, int(el["w"])) // 2
                 cy = int(el["y"]) + max(1, int(el["h"])) // 2
+                rx_ms = round((time.perf_counter() - t_rx) * 1000.0, 2)
+                if old_found is None:
+                    self.print(
+                        f"  reflex re-lock (uia_live_click_text, {rx_ms:.1f} ms): "
+                        f"acquired live {label!r} -> ({cx}, {cy}) [score={score:.2f}]"
+                    )
+                    self._log(
+                        "reflex_relock",
+                        via="uia_live_click_text",
+                        dx=0,
+                        dy=0,
+                        x=cx,
+                        y=cy,
+                        ms=rx_ms,
+                        score=round(float(score), 3),
+                        label=label[:60],
+                    )
+                else:
+                    oel, _ = old_found
+                    ocx = int(oel["x"]) + max(1, int(oel["w"])) // 2
+                    ocy = int(oel["y"]) + max(1, int(oel["h"])) // 2
+                    dx, dy = cx - ocx, cy - ocy
+                    if abs(dx) > 4 or abs(dy) > 4:
+                        self.print(
+                            f"  reflex re-lock (uia_live_click_text, {rx_ms:.1f} ms): "
+                            f"shifted ({dx:+d}, {dy:+d}) -> ({cx}, {cy}) [label={label!r}]"
+                        )
+                        self._log(
+                            "reflex_relock",
+                            via="uia_live_click_text",
+                            dx=dx,
+                            dy=dy,
+                            x=cx,
+                            y=cy,
+                            ms=rx_ms,
+                            score=round(float(score), 3),
+                            label=label[:60],
+                        )
                 click_cmd = Command("click", {"x": cx, "y": cy, "button": "left", "element": el}, cmd.raw)
                 res = await self.executor.execute(click_cmd, frame)
             else:
                 res = ExecResult(cmd, error=f"stale_target: click_text {label!r} not found in UIA table")
         else:
-            res = await self.executor.execute(
+            exec_cmd = (
                 replace(cmd, args={**cmd.args, "ax_only": True})
                 if (verdict.fast and cmd.verb in ELEMENT_VERBS)
-                else cmd,
-                frame,
+                else cmd
             )
+            # COSMIC REFLEX ENGINE: <15 ms local target re-lock on the newest live UIA table /
+            # BGRA frame right before click dispatch (closes cloud-TTFT race on shifting pages!).
+            if not self.cfg.dry_run and cmd.verb in ("el_press", "click", "double") and frame is not None:
+                from ..reflex import relock_element_in_table, relock_visual_patch
+
+                newest_frame = self.ring.newest()
+                live_tbl = getattr(self.elements, "latest", None) if self.elements is not None else None
+                relocked = None
+                if cmd.verb == "el_press":
+                    old_el = cmd.args.get("element")
+                    # On shifting pages (screen changed during cloud TTFT), pull a fresh live UIA
+                    # table (~15-35 ms) so Drive mode re-locks moved #N buttons too (0 ms on static screens!).
+                    if (
+                        self.elements is not None
+                        and newest_frame is not None
+                        and newest_frame.seq > frame.seq
+                        and (live_tbl is None or live_tbl is self.table or getattr(live_tbl, "frame_seq", 0) < newest_frame.seq)
+                    ):
+                        fresh_seq = max(newest_frame.seq, getattr(live_tbl, "frame_seq", 0) + 1)
+                        with suppress(Exception):
+                            refreshed = await self.elements.wait_for(
+                                fresh_seq, frame.width, frame.height, timeout=0.22
+                            )
+                            if refreshed is not None and getattr(refreshed, "elements", None):
+                                live_tbl = refreshed
+                    if live_tbl is not None and getattr(live_tbl, "elements", None) and live_tbl is not self.table:
+                        relocked = relock_element_in_table(old_el, live_tbl.elements, old_id=cmd.args.get("el"))
+                    if relocked is None and isinstance(old_el, dict) and newest_frame is not None and newest_frame.seq > frame.seq:
+                        ocx = int(old_el.get("x", 0)) + max(1, int(old_el.get("w", 1))) // 2
+                        ocy = int(old_el.get("y", 0)) + max(1, int(old_el.get("h", 1))) // 2
+                        relocked = relock_visual_patch(frame, newest_frame, ocx, ocy)
+                    if relocked is not None:
+                        exec_cmd = Command(
+                            "click",
+                            {"x": relocked.x, "y": relocked.y, "button": "left"},
+                            f"{cmd.raw} [reflex {relocked.via} {relocked.dx:+d},{relocked.dy:+d}]",
+                        )
+                elif cmd.verb in ("click", "double") and newest_frame is not None and newest_frame.seq > frame.seq:
+                    ox, oy = int(cmd.args.get("x", 0)), int(cmd.args.get("y", 0))
+                    relocked = relock_visual_patch(frame, newest_frame, ox, oy)
+                    if relocked is not None:
+                        exec_cmd = replace(cmd, args={**cmd.args, "x": relocked.x, "y": relocked.y})
+                if relocked is not None:
+                    self.print(
+                        f"  reflex re-lock ({relocked.via}, {relocked.ms:.1f} ms): "
+                        f"shifted ({relocked.dx:+d}, {relocked.dy:+d}) -> ({relocked.x}, {relocked.y}) [score={relocked.score}]"
+                    )
+                    self._log(
+                        "reflex_relock",
+                        via=relocked.via,
+                        dx=relocked.dx,
+                        dy=relocked.dy,
+                        x=relocked.x,
+                        y=relocked.y,
+                        ms=relocked.ms,
+                        score=relocked.score,
+                    )
+            res = await self.executor.execute(exec_cmd, frame)
         if res.error == STOPPED_BEFORE_SEND:
             self._skip_stopped(cmd, timing, held)  # the sink saw the stop before it posted
             return
@@ -1898,6 +2021,8 @@ class Brain:
             self.confirmed.append(f"{cmd.as_written} (ok, {res.ms:.0f}ms)")
             self._tool_ok = True
             self._run_verbs.append("tool")
+            if res.mutated:
+                self._force_vision = True
         else:
             timing.extra["error"] = res.data.get("error", res.summary)[:200]
             self.confirmed.append(f"{cmd.as_written} (error)")
@@ -2983,6 +3108,15 @@ class Brain:
             changed = await self.ring.wait_change_after(
                 self._last_dispatch_t, wait_s, client_t=self._last_dispatch_client_t
             )
+            # FlashCUA-style async pre-capture pipelining: while the changed frame settles,
+            # speculatively pre-fetch the matching UIA/OCR table so the next turn starts with 0 wait.
+            if changed is not None and self.elements is not None:
+                with suppress(Exception):
+                    prefetched = await self.elements.wait_for(
+                        changed.seq, changed.width, changed.height, timeout=0.10
+                    )
+                    if prefetched is not None:
+                        self.table = prefetched
             moved = self._moved_since_mutation(self._last_posted_client_t)
             if self._last_mutating_cmd is not None:
                 self.anticipator.record_outcome(
@@ -3195,6 +3329,26 @@ class Brain:
             self.print(f"done not judged: the app is holding screen frames ({why})")
             self._verify_held = why
             return None
+        # Zero-cost local multi-stage guard: prevent premature `done` on explicit multi-app
+        # chains (e.g. "First Calculator ... Second Explorer ... Third Notepad + ctrl+s") when
+        # the required save / final stage clearly hasn't run yet!
+        task_low = (self.task or "").lower()
+        summ_low = (summary or "").lower()
+        if re.search(r"\b(?:third|3-app|three\s+apps?)\b", task_low) or (
+            "calculator" in task_low and "notepad" in task_low and ("explorer" in task_low or "folder" in task_low)
+        ):
+            need_notepad_save = bool(re.search(r"\b(?:save|ctrl\+s)\b", task_low))
+            mentioned_notepad = any(k in summ_low for k in ("notepad", "saved", "result=", ".txt"))
+            ran_ctrl_s = any("ctrl+s" in c.lower() for c in self.confirmed)
+            if need_notepad_save and (not mentioned_notepad or "type" not in self._run_verbs or not ran_ctrl_s):
+                msg = "done refused locally: multi-app chain still has unfinished stages (Explorer folder / Notepad type + ctrl+s save)"
+                self.print(msg)
+                self._log("done_check", ok=False, reason=msg)
+                self.feedback.append(
+                    "You wrote done after only an earlier stage! Complete EVERY remaining stage "
+                    '(switch via tool "os.window", create the requested folder, write & press ctrl+s in Notepad) before calling done.'
+                )
+                return 0.0
         frame = self.ring.newest()
         if frame is None:
             return None

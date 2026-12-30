@@ -965,6 +965,26 @@ class LocalToolRunner:
         win32gui.EnumWindows(_cb, None)
         if not matches:
             raise LookupError(f"no visible window matching {query!r}")
+        _browser_markers = ("microsoft\u200b edge", "microsoft edge", "google chrome", "mozilla firefox", "brave")
+        query_wants_browser = any(b in query for b in ("edge", "chrome", "firefox", "brave", "http", "youtube", "support"))
+
+        def _rank_window(item: tuple[int, str, str]) -> tuple[int, int]:
+            _h, ttl, _c = item
+            tl = ttl.lower()
+            is_browser = any(m in tl for m in _browser_markers)
+            # Prefer exact title or app-suffix ("*file.txt - Notepad") over a browser tab
+            # whose title merely mentions the word (e.g. "Help in Notepad | Microsoft Edge").
+            if tl == query:
+                tier = 0
+            elif tl.endswith(f" - {query}") or tl.endswith(f" \u2014 {query}"):
+                tier = 1
+            elif not is_browser or query_wants_browser:
+                tier = 2
+            else:
+                tier = 3
+            return (tier, len(tl))
+
+        matches.sort(key=_rank_window)
         hwnd, title, cls = matches[0]
         if action == "close" and cls in _PROTECTED_WINDOW_CLASSES:
             raise PermissionError(f"refused to close protected OS shell class: {cls}")
@@ -1041,7 +1061,8 @@ class LocalToolRunner:
         return {"chars": len(text)}
 
     def _os_open_app(self, args: dict[str, Any]) -> dict[str, Any]:
-        app = str(args.get("app") or args.get("name") or args.get("value") or "").strip().lower()
+        raw = str(args.get("app") or args.get("name") or args.get("path") or args.get("value") or "").strip().lower()
+        app = os.path.basename(raw.replace("\\", "/")).removesuffix(".exe").strip()
         if app not in _ALLOWED_APPS:
             raise PermissionError(f"app {app!r} is not in the safe allowlist: {', '.join(sorted(_ALLOWED_APPS))}")
         cmd = _ALLOWED_APPS[app]

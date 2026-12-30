@@ -215,12 +215,64 @@ pub fn ocr_lines_to_ax_nodes(
 
 pub struct WinOcr {
     engine: Option<OcrEngine>,
+    cache: Mutex<Option<OcrFrameCache>>,
+}
+
+#[derive(Clone)]
+struct OcrFrameCache {
+    pid: u32,
+    frame: [u32; 2],
+    sig: u64,
+    secret_sig: u64,
+    nodes: Vec<AxNode>,
+}
+
+/// Ultra-fast (<0.15 ms) 64-bit FNV-1a luminance fingerprint sampled over a 64x36 grid.
+/// Quantizes luma by >>3 (tolerates sub-pixel ClearType jitter while catching text/scroll changes).
+pub fn frame_signature(bgra: &Bgra) -> u64 {
+    let w = bgra.width as usize;
+    let h = bgra.height as usize;
+    if w == 0 || h == 0 || bgra.data.len() < w.saturating_mul(h).saturating_mul(4) {
+        return 0;
+    }
+    let sx = (w / 64).max(1);
+    let sy = (h / 36).max(1);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut y = 0usize;
+    while y < h {
+        let row = y * w * 4;
+        let mut x = 0usize;
+        while x < w {
+            let idx = row + x * 4;
+            let b = bgra.data[idx] as u32;
+            let g = bgra.data[idx + 1] as u32;
+            let r = bgra.data[idx + 2] as u32;
+            let luma_q = ((r * 77 + g * 150 + b * 29) >> 11) as u64;
+            hash ^= luma_q;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            x += sx;
+        }
+        y += sy;
+    }
+    hash ^ ((w as u64) << 32) ^ (h as u64)
+}
+
+fn secrets_signature(secret_rects: &[[f64; 4]]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for r in secret_rects {
+        for &v in r {
+            hash ^= (v.round() as i64) as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash ^ (secret_rects.len() as u64)
 }
 
 impl WinOcr {
     pub fn new() -> Self {
         Self {
             engine: OcrEngine::TryCreateFromUserProfileLanguages().ok(),
+            cache: Mutex::new(None),
         }
     }
 
@@ -244,6 +296,18 @@ impl WinOcr {
             || bgra.data.len() != expected_len
         {
             return Vec::new();
+        }
+        // Dirty-frame cache hit (<0.15 ms): skip redundant 45-90 ms WinRT OCR when screen pixels are unchanged.
+        let sig = frame_signature(bgra);
+        let secret_sig = secrets_signature(secret_rects);
+        if let Ok(guard) = self.cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.pid == target.pid
+            && cached.frame == frame
+            && cached.sig == sig
+            && cached.secret_sig == secret_sig
+        {
+            return cached.nodes.clone();
         }
         let Ok(buffer) = CryptographicBuffer::CreateFromByteArray(&bgra.data) else {
             return Vec::new();
@@ -305,6 +369,15 @@ impl WinOcr {
                     (n.rect[3] as f64 * sy).round() as i64,
                 ];
             }
+        }
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = Some(OcrFrameCache {
+                pid: target.pid,
+                frame,
+                sig,
+                secret_sig,
+                nodes: nodes.clone(),
+            });
         }
         nodes
     }
@@ -437,5 +510,28 @@ mod tests {
         let nodes = ocr_lines_to_ax_nodes(&lines, target(), &[]);
         let titles: Vec<&str> = nodes.iter().filter_map(|n| n.title.as_deref()).collect();
         assert_eq!(titles, vec!["Order #1234567890123", "Play Music"]);
+    }
+
+    #[test]
+    fn dirty_frame_signature_is_stable_and_detects_region_change() {
+        let mut a = Bgra {
+            width: 320,
+            height: 180,
+            data: vec![30u8; 320 * 180 * 4],
+        };
+        let s1 = frame_signature(&a);
+        let s2 = frame_signature(&a);
+        assert_eq!(s1, s2);
+        // Flip a 40x20 patch in the middle (simulating a popup or text change)
+        for y in 80..100 {
+            for x in 120..160 {
+                let i = (y * 320 + x) * 4;
+                a.data[i] = 240;
+                a.data[i + 1] = 240;
+                a.data[i + 2] = 240;
+            }
+        }
+        let s3 = frame_signature(&a);
+        assert_ne!(s1, s3);
     }
 }

@@ -43,6 +43,11 @@ _EXCLUDED_SOM_LABELS = frozenset(
         "channel watermark",
         "चैनल का वॉटरमार्क",
         "close tab",
+        "translate to",
+        "translate this page",
+        "never translate",
+        "always translate",
+        "show original",
     }
 )
 

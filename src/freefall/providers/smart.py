@@ -21,6 +21,11 @@ from .base import Frame, Message, Provider, ProviderError, StreamTiming, ToolSpe
 DEFAULT_DEEP_SPEC = "gemini:gemini-helium"
 DEFAULT_FAST_SPEC = "gemini:gemini-3.5-flash-lite"
 DEFAULT_FAST_BACKUP_SPEC = "gemini:gemini-3-flash-preview"
+DEFAULT_FAST_BACKUP_SPECS = (
+    "gemini:gemini-3-flash-preview",
+    "gemini:gemini-3.1-flash-lite",
+    "gemini:gemini-3.1-flash-lite-preview",
+)
 DEEP_FIRST_TOKEN_TIMEOUT_S = 2.5
 FAST_FIRST_TOKEN_TIMEOUT_S = 8.5
 
@@ -83,33 +88,64 @@ class SmartRouterProvider:
         fast: Provider,
         *,
         fast_backup: Provider | None = None,
+        fast_backups: Sequence[Provider] = (),
         router: EdgeComputeRouter | None = None,
     ) -> None:
         self.deep = deep
         self.fast = fast
         self.fast_backup = fast_backup
+        self._fast_chain: list[tuple[str, Provider]] = [("fast", fast)]
+        seen_ids = {id(fast)}
+        if fast_backup is not None and id(fast_backup) not in seen_ids:
+            self._fast_chain.append(("fast_backup", fast_backup))
+            seen_ids.add(id(fast_backup))
+        idx = 2
+        for extra in fast_backups:
+            if extra is not None and id(extra) not in seen_ids:
+                self._fast_chain.append((f"fast_backup_{idx}", extra))
+                seen_ids.add(id(extra))
+                idx += 1
         self._active: Provider = fast
         self.mode: str = "fast"
         self.router = router or EdgeComputeRouter(cooldown_s=180.0)
         self.router.lane("deep", is_local=False)
-        self.router.lane("fast", is_local=False)
-        if fast_backup is not None:
-            self.router.lane("fast_backup", is_local=False)
+        for lane_name, _ in self._fast_chain:
+            self.router.lane(lane_name, is_local=False)
+
+    def _lane_for(self, prov: Provider) -> str:
+        if prov is self.deep:
+            return "deep"
+        for name, p in self._fast_chain:
+            if p is prov:
+                return name
+        return "fast"
+
+    def _provider_for(self, name: str) -> Provider:
+        if name == "deep":
+            return self.deep
+        for n, p in self._fast_chain:
+            if n == name:
+                return p
+        return self.fast
 
     def set_next_media_resolution(self, res: str | None) -> None:
         """Forward a one-turn media resolution override (e.g. MEDIA_RESOLUTION_HIGH on miss) to all lanes."""
-        for prov in (self.deep, self.fast, self.fast_backup):
+        for prov in (self.deep, *(p for _, p in self._fast_chain)):
             if prov is not None and hasattr(prov, "next_media_resolution"):
                 prov.next_media_resolution = res
 
     def select_for_task(self, task: str) -> str:
         want = classify_task_complexity(task)
-        candidates = ["deep", "fast"] if want == "deep" else ["fast", "deep"]
+        fast_names = [n for n, _ in self._fast_chain]
+        candidates = ["deep", *fast_names] if want == "deep" else [*fast_names, "deep"]
         picked = self.router.choose(candidates, prefer=want)
-        chosen = picked if picked in ("deep", "fast") else want
-        self.mode = chosen
-        self._active = self.deep if chosen == "deep" else self.fast
-        return chosen
+        if picked == "deep":
+            self.mode = "deep"
+            self._active = self.deep
+            return "deep"
+        self.mode = "fast"
+        self._active = self._provider_for(picked)
+        return "fast"
 
     def escalate_deep(self) -> bool:
         """Promote the active lane to `deep` for recovery/strategy-pivot turns."""
@@ -211,16 +247,22 @@ class SmartRouterProvider:
         max_tokens: int = 800,
     ) -> AsyncIterator[str]:
         active = self._active
-        lane_name = "deep" if active is self.deep else ("fast_backup" if active is self.fast_backup else "fast")
-        # If primary fast lane is cooled down after a 429/stall, start directly on fast_backup.
-        if active is self.fast and self.fast_backup is not None:
-            picked = self.router.choose(["fast", "fast_backup"], prefer="fast")
-            if picked == "fast_backup":
-                active = self.fast_backup
-                self._active = self.fast_backup
-                lane_name = "fast_backup"
+        lane_name = self._lane_for(active)
+        # If the active fast lane is cooled down after a 429/stall, start directly on the
+        # first healthy backup bucket so we never waste a round-trip on an exhausted quota.
+        if active is not self.deep and len(self._fast_chain) > 1:
+            fast_names = [n for n, _ in self._fast_chain]
+            picked = self.router.choose(fast_names, prefer=lane_name)
+            if picked != lane_name:
+                active = self._provider_for(picked)
+                self._active = active
+                lane_name = picked
+        if active is self.deep:
+            fallbacks = list(self._fast_chain)
+        else:
+            fallbacks = [(n, p) for n, p in self._fast_chain if n != lane_name]
         timeout_s = DEEP_FIRST_TOKEN_TIMEOUT_S if active is self.deep else (
-            FAST_FIRST_TOKEN_TIMEOUT_S if (active is self.fast and self.fast_backup is not None) else None
+            FAST_FIRST_TOKEN_TIMEOUT_S if fallbacks else None
         )
         yielded = False
         try:
@@ -241,25 +283,17 @@ class SmartRouterProvider:
             self.router.record_err(lane_name, transient=transient)
             if yielded or not transient:
                 raise
-            # Build ordered failover list (different quota bucket on 429/503/stall!).
-            fallbacks: list[tuple[str, Provider]] = []
-            if active is self.deep:
-                fallbacks.append(("fast", self.fast))
-                if self.fast_backup is not None:
-                    fallbacks.append(("fast_backup", self.fast_backup))
-            elif active is self.fast and self.fast_backup is not None:
-                fallbacks.append(("fast_backup", self.fast_backup))
-            elif active is self.fast_backup:
-                fallbacks.append(("fast", self.fast))
+            # Cascade across all remaining independent quota buckets on 429/503/stall!
             last_err: Exception = exc
-            for fb_name, fb_prov in fallbacks:
+            for idx, (fb_name, fb_prov) in enumerate(fallbacks):
                 self.mode = "fast"
                 self._active = fb_prov
+                fb_timeout = FAST_FIRST_TOKEN_TIMEOUT_S if idx < len(fallbacks) - 1 else None
                 try:
                     async for chunk in self._stream_with_ttft_budget(
                         fb_prov,
                         fb_name,
-                        None,
+                        fb_timeout,
                         messages,
                         images=images,
                         tools=tools,
@@ -285,10 +319,17 @@ def create(model: str, config: Config) -> SmartRouterProvider:
         deep_spec, fast_spec = DEFAULT_DEEP_SPEC, DEFAULT_FAST_SPEC
     deep = get_provider(deep_spec, config)
     fast = get_provider(fast_spec, config)
-    fast_backup = None
-    if DEFAULT_FAST_BACKUP_SPEC not in (deep_spec, fast_spec):
+    backups: list[Provider] = []
+    for spec in DEFAULT_FAST_BACKUP_SPECS:
+        if spec in (deep_spec, fast_spec):
+            continue
         try:
-            fast_backup = get_provider(DEFAULT_FAST_BACKUP_SPEC, config)
+            backups.append(get_provider(spec, config))
         except Exception:
-            fast_backup = None
-    return SmartRouterProvider(deep=deep, fast=fast, fast_backup=fast_backup)
+            continue
+    return SmartRouterProvider(
+        deep=deep,
+        fast=fast,
+        fast_backup=backups[0] if backups else None,
+        fast_backups=tuple(backups[1:]),
+    )
